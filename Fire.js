@@ -38,11 +38,17 @@ function seedOf(text) {
 
 // Seats around the fire: alternating left and right, the first two nearest.
 // Returns {x, y, side, depth, scale} in scene pixels for seat i of n.
+// The fire sits on the ground at GROUND (the middle of its stone ring);
+// the flames rise from BASE. Both are fractions of the scene height.
+var GROUND = 0.84, BASE = 0.815
+function flameHeight(h, heat) { return h * (0.30 + heat * 0.26) }
+function flameWidth(w, heat) { return w * (0.085 + heat * 0.035) }
+
 function seat(i, n, w, h) {
   var cx = w / 2, base = h * 0.80
   var side = i % 2 === 0 ? -1 : 1
   var row = Math.floor(i / 2)
-  var spread = w * (0.205 + row * 0.065)
+  var spread = w * (0.25 + row * 0.06)
   var lift = row * h * 0.035
   var depth = 1 - row * 0.09
   return { x: cx + side * spread, y: base - lift, side: side, depth: depth, scale: depth * 1.22 }
@@ -50,8 +56,8 @@ function seat(i, n, w, h) {
 
 // where the fire sits and how big its hit area is
 function fireRect(w, h) {
-  var fw = w * 0.30, fh = h * 0.78
-  return { x: (w - fw) / 2, y: h * 0.84 - fh, width: fw, height: fh }
+  var fw = w * 0.38, fh = h * 0.80
+  return { x: (w - fw) / 2, y: h * GROUND + h * 0.06 - fh, width: fw, height: fh }
 }
 
 // ------------------------------------------------------------------ painting helpers
@@ -71,42 +77,54 @@ function glow(ctx, x, y, r, inner, outer) {
 // ------------------------------------------------------------------ ground, stones, logs
 
 function paintGround(ctx, w, h, heat) {
-  var cx = w / 2, gy = h * 0.84
+  var cx = w / 2, gy = h * GROUND
   ctx.save()
-  // warm light spilling over the wallpaper
+  // warm light lying on the ground round the fire, flat like the ground is
   ctx.globalCompositeOperation = "lighter"
   ctx.save()
-  ctx.translate(cx, gy - h * 0.12)
-  ctx.scale(1, 0.62)
-  glow(ctx, 0, 0, w * 0.48, rgba(255, 140, 50, 0.22 * heat), rgba(255, 90, 20, 0))
+  ctx.translate(cx, gy)
+  ctx.scale(1, 0.21)
+  glow(ctx, 0, 0, w * 0.40, rgba(255, 140, 60, 0.30 * heat), rgba(255, 100, 30, 0))
+  ctx.restore()
+  // and a softer glow in the air above it
+  ctx.save()
+  ctx.translate(cx, gy - h * 0.22)
+  ctx.scale(1, 0.75)
+  glow(ctx, 0, 0, w * 0.36, rgba(255, 130, 50, 0.12 * heat), rgba(255, 90, 20, 0))
   ctx.restore()
   ctx.globalCompositeOperation = "source-over"
-  // the ash bed
+  // the shadow the ring and the ash bed leave on the ground
+  ctx.save()
+  ctx.translate(cx, gy + h * 0.012)
+  ctx.scale(1, 0.26)
+  glow(ctx, 0, 0, w * 0.21, "rgba(12,8,6,0.62)", "rgba(12,8,6,0)")
+  ctx.restore()
   ctx.save()
   ctx.translate(cx, gy)
-  ctx.scale(1, 0.26)
-  glow(ctx, 0, 0, w * 0.17, "rgba(20,14,12,0.55)", "rgba(20,14,12,0)")
+  ctx.scale(1, 0.28)
+  glow(ctx, 0, 0, w * 0.13, "rgba(30,22,20,0.85)", "rgba(30,22,20,0)")
   ctx.restore()
   ctx.restore()
 }
 
 function paintStones(ctx, w, h, heat, front) {
-  var cx = w / 2, gy = h * 0.84, rx = w * 0.135, ry = h * 0.055
-  var count = 11
+  var cx = w / 2, gy = h * GROUND, rx = w * 0.165, ry = h * 0.068
+  var count = 13
   for (var i = 0; i < count; i++) {
-    var a = Math.PI * 2 * i / count + 0.2
+    var a = Math.PI * 2 * i / count + 0.12
     var sy = Math.sin(a)
     if (front ? sy < 0 : sy >= 0) continue
     var x = cx + Math.cos(a) * rx, y = gy + sy * ry
-    var sw = (w * 0.030 + hash(i * 3.1) * w * 0.012) * (front ? 1 : 0.85)
-    var sh = sw * (0.62 + hash(i * 5.3) * 0.2)
+    // nearer stones look a little bigger
+    var sw = (w * 0.036 + hash(i * 3.1) * w * 0.006) * (0.86 + 0.14 * (sy + 1) / 2)
+    var sh = sw * (0.58 + hash(i * 5.3) * 0.12)
     ctx.save()
     ctx.translate(x, y)
-    ctx.rotate((hash(i * 7.7) - 0.5) * 0.4)
+    ctx.rotate((hash(i * 7.7) - 0.5) * 0.25)
     var g = ctx.createLinearGradient(0, -sh, 0, sh * 0.6)
-    var lit = front ? 0.75 : 0.35
-    g.addColorStop(0, rgba(mix(70, 150, heat * lit), mix(66, 96, heat * lit), mix(70, 70, heat * lit), 1))
-    g.addColorStop(1, "rgba(28,26,30,1)")
+    var lit = front ? 0.30 : 0.95
+    g.addColorStop(0, rgba(mix(62, 170, heat * lit), mix(58, 104, heat * lit), mix(58, 62, heat * lit), 1))
+    g.addColorStop(1, front ? "rgba(22,20,22,1)" : "rgba(40,30,28,1)")
     ctx.fillStyle = g
     ctx.beginPath()
     ctx.moveTo(-sw / 2, sh * 0.3)
@@ -114,6 +132,15 @@ function paintStones(ctx, w, h, heat, front) {
     ctx.bezierCurveTo(sw * 0.55, -sh * 0.5, sw * 0.6, sh * 0.1, sw * 0.45, sh * 0.35)
     ctx.closePath()
     ctx.fill()
+    if (front) {
+      // firelight catching the top edge
+      ctx.strokeStyle = rgba(255, 150, 70, 0.35 * heat)
+      ctx.lineWidth = Math.max(1, sh * 0.10)
+      ctx.beginPath()
+      ctx.moveTo(-sw * 0.42, -sh * 0.25)
+      ctx.bezierCurveTo(-sw * 0.3, -sh * 0.62, sw * 0.1, -sh * 0.72, sw * 0.4, -sh * 0.42)
+      ctx.stroke()
+    }
     ctx.restore()
   }
 }
@@ -167,7 +194,7 @@ function paintLog(ctx, x1, y1, x2, y2, r, heat, t, seed, mode) {
   eg.addColorStop(0, "rgba(255,90,20,0)")
   for (var e = 0; e < 4; e++) {
     var flick = 0.45 + 0.55 * noise1(t * 2.3 + e * 4.1 + seed)
-    eg.addColorStop(0.18 + e * 0.22, rgba(255, 105 + 30 * flick, 30, 0.5 * heat * flick))
+    eg.addColorStop(0.18 + e * 0.22, rgba(255, 100 + 30 * flick, 30, 0.34 * heat * flick))
   }
   eg.addColorStop(1, "rgba(255,90,20,0)")
   ctx.fillStyle = eg
@@ -179,14 +206,18 @@ function paintLog(ctx, x1, y1, x2, y2, r, heat, t, seed, mode) {
 
 // extra: logs friends threw on (0..3); they lie across the base like the others
 function paintLogs(ctx, w, h, heat, t, extra, mode) {
-  var cx = w / 2, gy = h * 0.84, r = w * 0.016
-  paintLog(ctx, cx - w * 0.10, gy + h * 0.02, cx + w * 0.07, gy - h * 0.035, r, heat, t, 1, mode)
-  paintLog(ctx, cx + w * 0.10, gy + h * 0.025, cx - w * 0.06, gy - h * 0.03, r * 1.05, heat, t, 2, mode)
-  paintLog(ctx, cx - w * 0.02, gy + h * 0.04, cx + w * 0.015, gy - h * 0.05, r * 0.9, heat, t, 3, mode)
+  var cx = w / 2, gy = h * GROUND, r = w * 0.019
+  var apx = cx, apy = gy - h * 0.19
+  // the tepee: each log runs from the top, where the flames hide its cut end, to the ground
+  var feet = [[-0.090, -0.018], [0.092, -0.016], [-0.038, -0.036], [0.042, -0.034]]
   extra = Math.min(3, extra | 0)
-  if (extra > 0) paintLog(ctx, cx - w * 0.115, gy - h * 0.005, cx + w * 0.045, gy - h * 0.075, r * 0.95, heat, t, 4, mode)
-  if (extra > 1) paintLog(ctx, cx + w * 0.115, gy, cx - w * 0.04, gy - h * 0.07, r * 0.9, heat, t, 5, mode)
-  if (extra > 2) paintLog(ctx, cx - w * 0.07, gy + h * 0.05, cx + w * 0.085, gy + h * 0.035, r, heat, t, 6, mode)
+  var more = [[-0.112, 0.006], [0.112, 0.008], [0.0, -0.044]]
+  for (var e = 0; e < extra; e++) feet.push(more[e])
+  for (var i = 0; i < feet.length; i++)
+    paintLog(ctx, apx + feet[i][0] * w * 0.12, apy + h * 0.01 * (i % 2), cx + feet[i][0] * w, gy + feet[i][1] * h, r * (0.92 + 0.12 * hash(i * 2.3)), heat, t, i + 1, mode)
+  // two lying across the base in front
+  paintLog(ctx, cx - w * 0.115, gy + h * 0.030, cx + w * 0.085, gy + h * 0.008, r * 1.08, heat, t, 7, mode)
+  paintLog(ctx, cx + w * 0.115, gy + h * 0.034, cx - w * 0.080, gy + h * 0.012, r * 1.02, heat, t, 8, mode)
 }
 
 // The parts of the scene that only change with the heat or the number of
@@ -214,46 +245,63 @@ function tongue(ctx, x, base, width, height, sway, curl, c, alpha) {
   ctx.fillStyle = g
   ctx.beginPath()
   ctx.moveTo(x - width / 2, base)
-  ctx.bezierCurveTo(x - width * 0.7, base - height * 0.38, tipX - width * 0.25 - curl, tipY + height * 0.40, tipX, tipY)
-  ctx.bezierCurveTo(tipX + width * 0.1 - curl * 0.5, tipY + height * 0.34, x + width * 0.7, base - height * 0.36, x + width / 2, base)
+  ctx.bezierCurveTo(x - width * 0.68, base - height * 0.34, tipX - width * 0.16 - curl, tipY + height * 0.42, tipX, tipY)
+  ctx.bezierCurveTo(tipX + width * 0.06 - curl * 0.5, tipY + height * 0.36, x + width * 0.68, base - height * 0.32, x + width / 2, base)
   ctx.quadraticCurveTo(x, base + width * 0.25, x - width / 2, base)
   ctx.fill()
 }
 
-// heat 0..1 sets the size; calm 0..1 (a focus session) makes it steadier and bluer at the root
+// heat 0..1 sets the size; calm 0..1 (a focus session) makes it steadier and bluer at the root.
+// The tongues stand in a bell, tallest in the middle, and lean together with
+// one breath of wind, so the fire reads as one living shape rather than noise.
 function paintFlames(ctx, w, h, t, heat, calm, seed) {
-  var cx = w / 2, base = h * 0.80
-  var H = h * (0.24 + heat * 0.22)
-  var W = w * (0.070 + heat * 0.030)
+  var cx = w / 2, base = h * BASE
+  var H = flameHeight(h, heat)
+  var W = flameWidth(w, heat)
   var jitter = 1 - calm * 0.55
+  var wind = wobble(t * 0.55, 7) * W * 0.30 * jitter
+  var breath = 1 + 0.06 * Math.sin(t * 1.3) * jitter
   ctx.save()
   ctx.globalCompositeOperation = "lighter"
-  glow(ctx, cx, base - H * 0.30, H * 1.05, rgba(255, 110, 40, 0.26 + 0.12 * heat), "rgba(255,70,20,0)")
+  glow(ctx, cx, base - H * 0.32, H * 0.95, rgba(255, 120, 45, 0.16 + 0.10 * heat), "rgba(255,80,20,0)")
   var layers = [
-    { n: 9, wf: 1.10, hf: 1.00, c: [235, 70, 22], a: 0.55 },
-    { n: 8, wf: 0.85, hf: 0.86, c: [255, 128, 36], a: 0.55 },
-    { n: 6, wf: 0.60, hf: 0.66, c: [255, 186, 70], a: 0.55 },
-    { n: 4, wf: 0.38, hf: 0.44, c: [255, 232, 160], a: 0.55 }
+    { n: 6, wf: 1.00, hf: 0.78, c: [210, 58, 18], a: 0.34 },
+    { n: 7, wf: 0.82, hf: 1.00, c: [245, 110, 30], a: 0.50 },
+    { n: 5, wf: 0.62, hf: 0.80, c: [255, 160, 54], a: 0.55 },
+    { n: 4, wf: 0.44, hf: 0.58, c: [255, 212, 112], a: 0.55 },
+    { n: 3, wf: 0.26, hf: 0.34, c: [255, 246, 214], a: 0.58 }
   ]
   for (var L = 0; L < layers.length; L++) {
     var ly = layers[L]
     for (var i = 0; i < ly.n; i++) {
-      var f = i / (ly.n - 1) - 0.5
+      var f = ly.n === 1 ? 0 : i / (ly.n - 1) - 0.5
       var phase = seed + L * 3.7 + i * 1.91
-      var x = cx + f * W * 1.5 * ly.wf + wobble(t * 0.9 + phase, 1) * W * 0.10 * jitter
-      var lick = noise1(t * (3.1 - calm * 1.2) + phase)
-      var hh = H * ly.hf * (1 - Math.abs(f) * 1.15) * (0.62 + 0.55 * lick * jitter + 0.18 * calm) * (0.8 + 0.4 * hash(phase * 1.3))
-      var sway = wobble(t * 1.9 + phase * 2, 2) * W * 0.55 * jitter + Math.sin(t * 0.7 + phase) * W * 0.10
-      var curl = wobble(t * 2.4 + phase, 4) * W * 0.35 * jitter
-      var ww = W * 0.55 * ly.wf * (0.8 + 0.35 * hash(phase))
+      var bell = Math.pow(Math.cos(f * Math.PI * 0.92), 1.4)
+      var x = cx + f * W * 1.25 * ly.wf + wobble(t * 0.7 + phase, 1) * W * 0.04 * jitter
+      var lick = noise1(t * (2.6 - calm * 1.0) + phase)
+      var hh = H * ly.hf * breath * (0.25 + 0.75 * bell) * (0.86 + 0.22 * lick * jitter + 0.06 * calm)
+      var lean = hh / H
+      var sway = wind * lean + wobble(t * 1.6 + phase * 2, 2) * W * 0.16 * jitter * lean
+      var curl = wobble(t * 2.0 + phase, 4) * W * 0.14 * jitter
+      var ww = W * 0.46 * ly.wf * (0.55 + 0.45 * bell)
       tongue(ctx, x, base, ww, Math.max(4, hh), sway, curl, ly.c, ly.a)
     }
   }
+  // a few small flames that break off the top, rise and go out
+  for (var k = 0; k < 3; k++) {
+    var life = 0.9 + hash(k * 4.1 + seed) * 0.5
+    var p = ((t + hash(k * 2.7) * life) % life) / life
+    var fx = cx + (hash(k * 6.3 + Math.floor((t + hash(k * 2.7) * life) / life)) - 0.5) * W * 0.8 + wind * 1.1
+    var fy = base - H * (0.62 + p * 0.38)
+    var fs = W * 0.22 * (1 - p) * jitter
+    if (fs > 1) tongue(ctx, fx, fy, fs, fs * 2.6, wind * 0.2, 0, [255, 150, 50], 0.45 * (1 - p))
+  }
   // the bright bed of coals at the root
   ctx.save()
-  ctx.translate(cx, base + h * 0.005)
-  ctx.scale(1, 0.30)
-  glow(ctx, 0, 0, W * 1.0, rgba(255, 210, 120, 0.55), "rgba(255,120,40,0)")
+  ctx.translate(cx, base + h * 0.012)
+  ctx.scale(1, 0.28)
+  glow(ctx, 0, 0, W * 0.95, rgba(255, 180, 90, 0.50), "rgba(255,110,40,0)")
+  glow(ctx, 0, 0, W * 0.55, rgba(255, 240, 200, 0.40), "rgba(255,180,90,0)")
   if (calm > 0.01) glow(ctx, 0, 0, W * 0.9, rgba(90, 140, 255, 0.55 * calm), "rgba(60,100,255,0)")
   ctx.restore()
   ctx.restore()
@@ -263,14 +311,14 @@ function paintFlames(ctx, w, h, t, heat, calm, seed) {
 
 // rising embers: deterministic in time, no state to keep
 function paintEmbers(ctx, w, h, t, heat, seed) {
-  var cx = w / 2, base = h * 0.78
+  var cx = w / 2, base = h * (BASE - 0.04)
   var count = Math.round(10 + heat * 18)
   ctx.save()
   ctx.globalCompositeOperation = "lighter"
   for (var i = 0; i < count; i++) {
     var life = 2.2 + hash(i * 9.1 + seed) * 2.0
     var p = ((t + hash(i * 3.3 + seed) * life) % life) / life
-    var x = cx + (hash(i * 1.7) - 0.5) * w * 0.10 + wobble(t * 0.8 + i, 3) * w * 0.05 * p + Math.sin(p * 6 + i) * w * 0.012
+    var x = cx + (hash(i * 1.7) - 0.5) * w * 0.12 + wobble(t * 0.8 + i, 3) * w * 0.05 * p + Math.sin(p * 6 + i) * w * 0.012
     var y = base - p * h * (0.55 + hash(i * 2.9) * 0.35)
     var a = (1 - p) * (p < 0.1 ? p * 10 : 1) * (0.6 + 0.4 * noise1(t * 6 + i))
     var r = Math.max(0.8, (1.6 + hash(i * 4.4) * 1.4) * (1 - p * 0.6)) * (w / 560)
@@ -485,8 +533,8 @@ function verdict(k) {
 function stickOf(p, w, h, heat) {
   var s = p.scale * (h / 300)
   var hx = p.x - p.side * 32 * s, hy = p.y - 30 * s
-  var H = h * (0.24 + heat * 0.22)
-  var tx = w / 2 + p.side * w * 0.03, ty = h * 0.80 - H * 0.42
+  var H = flameHeight(h, heat)
+  var tx = w / 2 + p.side * w * 0.035, ty = h * BASE - H * 0.42
   return { hx: hx, hy: hy, tx: tx, ty: ty, s: s }
 }
 
@@ -557,7 +605,7 @@ function paintToss(ctx, w, h, t, p, age, heat) {
   var s = p.scale * (h / 300)
   var q = age / 0.8
   var x0 = p.x - p.side * 30 * s, y0 = p.y - 34 * s
-  var x1 = w / 2, y1 = h * 0.80
+  var x1 = w / 2, y1 = h * BASE
   var x = mix(x0, x1, q), y = mix(y0, y1, q) - Math.sin(q * Math.PI) * h * 0.22
   var r = w * 0.012
   ctx.save()
@@ -627,7 +675,7 @@ function headOf(p, h, t, seed, away) {
 
 // a few soft wisps leaving the top of the flames and drifting off
 function paintSmoke(ctx, w, h, t, heat) {
-  var cx = w / 2, top = h * (0.80 - 0.24 - heat * 0.22)
+  var cx = w / 2, top = h * BASE - flameHeight(h, heat)
   ctx.save()
   for (var i = 0; i < 7; i++) {
     var life = 5 + hash(i * 2.7) * 3
@@ -666,7 +714,7 @@ function paintWave(ctx, head, age) {
 // a thin ring of light on the ground that fills as the shared session runs
 function paintFocus(ctx, w, h, progress, t) {
   if (progress <= 0) return
-  var cx = w / 2, gy = h * 0.84
+  var cx = w / 2, gy = h * GROUND
   ctx.save()
   ctx.translate(cx, gy)
   ctx.scale(1, 0.30)
@@ -675,12 +723,12 @@ function paintFocus(ctx, w, h, progress, t) {
   ctx.strokeStyle = "rgba(140,180,255,0.18)"
   ctx.lineWidth = 3
   ctx.beginPath()
-  ctx.arc(0, 0, w * 0.21, 0, Math.PI * 2)
+  ctx.arc(0, 0, w * 0.235, 0, Math.PI * 2)
   ctx.stroke()
   ctx.strokeStyle = rgba(160, 200, 255, 0.75 + 0.2 * Math.sin(t * 2))
   ctx.lineWidth = 4
   ctx.beginPath()
-  ctx.arc(0, 0, w * 0.21, Math.PI / 2, Math.PI / 2 + Math.PI * 2 * clamp(progress, 0, 1))
+  ctx.arc(0, 0, w * 0.235, Math.PI / 2, Math.PI / 2 + Math.PI * 2 * clamp(progress, 0, 1))
   ctx.stroke()
   ctx.restore()
 }

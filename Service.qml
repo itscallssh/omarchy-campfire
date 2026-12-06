@@ -716,6 +716,12 @@ Item {
       readonly property int screenHeight: modelData ? modelData.height : 1080
       readonly property int sceneHeight: Math.round(Math.min(screenHeight * 0.5, 330 * root.sceneScale * screenHeight / 1080))
       readonly property int sceneWidth: Math.round(sceneHeight * 560 / 300)
+      // with the Lakeside wallpaper the fire sits on the clearing by the water:
+      // where that spot of the picture lands once it covers the screen
+      readonly property bool onClearing: root.wallpaper && root.position === "center"
+      readonly property real coverScale: Math.max(screenWidth / 2560, screenHeight / 1440)
+      readonly property real spotX: 2560 * 0.526 * coverScale - (2560 * coverScale - screenWidth) / 2
+      readonly property real spotY: 1440 * 0.815 * coverScale - (1440 * coverScale - screenHeight) / 2
 
       visible: root.linkState === "linked" && !root.hidden && !root.sessionLocked
       color: "transparent"
@@ -723,8 +729,8 @@ Item {
       implicitHeight: sceneHeight + scene.headroom
       anchors { bottom: true; left: root.position !== "right"; right: root.position === "right" }
       margins {
-        bottom: 0
-        left: root.position === "center" ? Math.max(0, Math.round((screenWidth - sceneWidth) / 2)) : (root.position === "left" ? Math.round(screenWidth * 0.04) : 0)
+        bottom: win.onClearing ? Math.max(0, Math.round(screenHeight - spotY - sceneHeight * 0.16)) : 0
+        left: win.onClearing ? Math.max(0, Math.round(spotX - sceneWidth / 2)) : root.position === "center" ? Math.max(0, Math.round((screenWidth - sceneWidth) / 2)) : (root.position === "left" ? Math.round(screenWidth * 0.04) : 0)
         right: root.position === "right" ? Math.round(screenWidth * 0.04) : 0
       }
       exclusionMode: ExclusionMode.Ignore

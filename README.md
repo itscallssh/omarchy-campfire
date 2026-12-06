@@ -14,7 +14,7 @@ A small campfire on your Omarchy desktop with your friends sitting around it.
 - **Wave and mention.** Click your own face to wave; click a friend's to start a line with @their-name. You're told when someone mentions you.
 - **Focus together.** Start a focus session (5 to 120 minutes) and a ring of light runs round the fire for everyone until it's done. The fire burns calm and blue at the root meanwhile.
 - **What's playing.** A note by someone's name means music is on; hover their face to read the song (only if they allow it).
-- **Lakeside wallpaper.** Campfire comes with a night picture of a mountain lake, and sets it as your desktop background when it starts, so the fire sits on the shore. Turn it off in the settings and your previous wallpaper comes back.
+- **Lakeside wallpaper.** Campfire comes with a night picture of a mountain lake, and sets it as your desktop background when it starts, so the fire sits on the clearing by the water (with the fire position set to center). Turn it off in the settings and your previous wallpaper comes back.
 - The fire moves only while your desktop is in view (no windows on the workspace). Otherwise it holds still and costs nothing.
 
 ## Install

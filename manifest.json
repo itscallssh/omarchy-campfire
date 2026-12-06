@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.itscallssh.campfire",
   "name": "Campfire",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "author": "itscallssh",
   "license": "MIT",
   "description": "A small campfire on your desktop with your friends sitting around it, each with their GitHub face. What anyone types appears over their head letter by letter as they type it. Click the fire to stoke it and everyone sees the sparks; start a shared focus session and a ring of light runs round the fire until it's done; see who's away and what everyone is listening to. Sign in with GitHub once (gist permission only). Everything is sealed on your computer before it travels over public Nostr relays, which can't read it.",
