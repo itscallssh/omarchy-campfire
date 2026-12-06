@@ -27,12 +27,6 @@ omarchy bar put io.github.itscallssh.campfire --section right
 
 Click the flame in the bar and sign in with GitHub. If Paper Planes is signed in on this computer, you can reuse its sign-in with one click. Then light a fire and invite friends by their GitHub name.
 
-Open the circle from a key binding:
-
-```
-bindd = SUPER SHIFT, F, Campfire, exec, omarchy-shell shell toggle io.github.itscallssh.campfire
-```
-
 | In the bar | |
 |---|---|
 | Click | open the circle (talk, invite, sparks, focus) |

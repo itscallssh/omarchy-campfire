@@ -46,7 +46,7 @@ import urllib.error
 import urllib.request
 
 APP = "campfire"
-VERSION = "1.0.0"
+VERSION = "1.1.1"
 CARD_FILE = "campfire.json"
 CLIENT_ID = "Ov23liYpVGDBTsqfRTVw"   # the itscallssh OAuth app, device flow, no secret
 API = os.environ.get("CAMPFIRE_API", "https://api.github.com")
@@ -423,9 +423,12 @@ def form(url, fields):
             return json.loads(r.read() or b"{}")
     except urllib.error.HTTPError as e:
         try:
-            return json.loads(e.read() or b"{}")
+            j = json.loads(e.read() or b"{}")
         except ValueError:
-            return {"error": "http_%d" % e.code}
+            j = None
+        if not isinstance(j, dict) or not j.get("error"):
+            j = {"error": "http_%d" % e.code}
+        return j
     except (urllib.error.URLError, socket.timeout, OSError):
         return {"error": "offline"}
 
@@ -547,16 +550,20 @@ def finish(token, via):
     except Http as e:
         emit({"event": "error", "reason": "offline" if e.code == 0 else "failed"})
         return False
+    if not valid_user(user):
+        emit({"event": "error", "reason": "failed"})
+        return False
     if not ok:
         emit({"event": "error", "reason": "noscope"})
         return False
     put(TOKEN, token + "\n")
+    published = 0
     try:
         publish_card(token, user)
-    except Http as e:
-        emit({"event": "error", "reason": "offline" if e.code == 0 else "failed"})
-        return False
-    put(AUTH, json.dumps({"user": user, "via": via, "published": int(time.time())}))
+        published = int(time.time())
+    except (Http, ValueError, AttributeError, TypeError):
+        pass   # signed in all the same; status puts the card up later
+    put(AUTH, json.dumps({"user": user, "via": via, "published": published}))
     emit({"event": "done", "user": user, "via": via})
     return True
 
@@ -596,7 +603,7 @@ def cmd_login(source):
             return
         if err == "slow_down":
             interval += 5
-        elif err == "authorization_pending" or err == "offline":
+        elif not err or err in ("authorization_pending", "offline") or str(err).startswith("http_"):
             continue
         else:
             emit({"event": "error", "reason": "denied" if err == "access_denied" else "expired" if err == "expired_token" else "failed"})
@@ -1229,7 +1236,10 @@ def main(argv):
     if cmd == "status":
         cmd_status()
     elif cmd == "login":
-        cmd_login(argv[2] if len(argv) > 2 else "")
+        try:
+            cmd_login(argv[2] if len(argv) > 2 else "")
+        except Exception:
+            emit({"event": "error", "reason": "failed"})
     elif cmd == "logout":
         cmd_logout()
     elif cmd == "card" and len(argv) > 2:

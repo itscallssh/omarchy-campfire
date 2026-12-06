@@ -50,6 +50,7 @@ Item {
   property string loginCode: ""
   property string loginUrl: ""
   property string loginError: ""
+  property bool loginDone: false
 
   function validName(n) { return /^[A-Za-z0-9]([A-Za-z0-9]|-[A-Za-z0-9]){0,38}$/.test(String(n || "")) }
   function plain(s) { return String(s === undefined || s === null ? "" : s).replace(/[\u0000-\u0008\u000B-\u001F\u007F]/g, "") }
@@ -61,12 +62,13 @@ Item {
   function login(source) {
     if (loginProc.running) return
     loginState = "starting"
+    loginDone = false
     loginError = ""
     loginCode = ""
     loginProc.command = [helper, "login", source === "paperplanes" ? "paperplanes" : "device"]
     loginProc.running = true
   }
-  function cancelLogin() { loginProc.running = false; loginState = "" }
+  function cancelLogin() { loginState = ""; loginDone = false; loginProc.running = false }
   function logout() {
     send({ op: "quit" })
     runProc.running = false
@@ -121,12 +123,27 @@ Item {
           root.copyCode()
           root.openUrl(root.loginUrl)
         } else if (j.event === "done") {
+          // The helper is still running while this line is read, so check()
+          // would skip; take the name now and check once it has exited.
+          if (root.validName(j.user)) root.user = j.user
+          root.via = String(j.via || "device")
+          root.loginDone = true
+          root.linkState = "checking"
           root.loginState = ""
-          root.check()
         } else if (j.event === "error") {
           root.loginState = "error"
           root.loginError = String(j.reason || "failed")
         }
+      }
+    }
+    onExited: function(code) {
+      if (root.loginDone) {
+        root.loginDone = false
+        root.check()
+      } else if (root.loginState === "starting" || root.loginState === "code") {
+        // the helper stopped without a word (crashed or was killed)
+        root.loginState = "error"
+        root.loginError = "failed"
       }
     }
   }
