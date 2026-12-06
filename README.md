@@ -2,8 +2,6 @@
 
 A small campfire on your Omarchy desktop with your friends sitting around it.
 
-![Campfire](preview.png)
-
 - **Faces by the fire.** Everyone in your circle sits on a log, their GitHub picture as their face. Friends who stepped away fade back into the dark.
 - **Talk, live.** Whatever someone types appears over their head letter by letter as they type it, and settles into a speech bubble when they press Enter. Persian, Arabic and Hebrew read right to left.
 - **Stoke it.** Click the fire and a burst of sparks rises for everyone. Hearts, stars and smoke rings from the panel. The more friends sit down, the higher it burns.
