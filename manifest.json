@@ -1,0 +1,79 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.itscallssh.campfire",
+  "name": "Campfire",
+  "version": "1.0.0",
+  "author": "itscallssh",
+  "license": "MIT",
+  "description": "A small campfire on your desktop with your friends sitting around it, each with their GitHub face. What anyone types appears over their head letter by letter as they type it. Click the fire to stoke it and everyone sees the sparks; start a shared focus session and a ring of light runs round the fire until it's done; see who's away and what everyone is listening to. Sign in with GitHub once (gist permission only). Everything is sealed on your computer before it travels over public Nostr relays, which can't read it.",
+  "kinds": [
+    "service",
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "service": "Service.qml",
+    "barWidget": "BarWidget.qml"
+  },
+  "keepLoaded": true,
+  "barWidget": {
+    "displayName": "Campfire",
+    "description": "Click to talk at the fire; right-click to stoke it; middle-click to hide or show the fire on your desktop.",
+    "category": "Desktop",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "position": "center",
+      "size": "medium",
+      "monitor": "",
+      "shareMusic": true,
+      "joinNotices": true
+    },
+    "schema": [
+      {
+        "key": "position",
+        "type": "enum",
+        "label": "Fire position",
+        "defaultValue": "center",
+        "options": [
+          "left",
+          "center",
+          "right"
+        ],
+        "description": "Where the fire sits along the bottom of your desktop."
+      },
+      {
+        "key": "size",
+        "type": "enum",
+        "label": "Fire size",
+        "defaultValue": "medium",
+        "options": [
+          "small",
+          "medium",
+          "large"
+        ],
+        "description": "How big the fire and the people around it are."
+      },
+      {
+        "key": "monitor",
+        "type": "string",
+        "label": "Monitor",
+        "defaultValue": "",
+        "description": "Optional. The monitor the fire sits on, by name (as hyprctl monitors shows it). Empty means the first monitor."
+      },
+      {
+        "key": "shareMusic",
+        "type": "boolean",
+        "label": "Share what's playing",
+        "defaultValue": true,
+        "description": "Show friends the title and artist of the song you're playing."
+      },
+      {
+        "key": "joinNotices",
+        "type": "boolean",
+        "label": "Tell me when friends sit down",
+        "defaultValue": true,
+        "description": "A quiet notification when a friend arrives while the fire is out of view."
+      }
+    ]
+  }
+}

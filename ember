@@ -1,0 +1,1223 @@
+#!/usr/bin/env python3
+"""ember: the helper behind Campfire.
+
+Campfire keeps a small fire on your desktop. Friends you invite sit around it.
+What they type shows above their heads as they type it, sparks fly when
+someone throws one, and when you start a focus session together everyone's
+fire burns in step.
+
+Who you are is your GitHub name, proved once by signing in with gist
+permission only. Each computer gets its own campfire key; a public gist
+(campfire.json) says which key belongs to your name, so friends can check that
+the person by the fire is who they say.
+
+Talk travels over public Nostr relays (plain WebSockets, no account). Every
+event is sealed with the circle's key before it leaves your computer, so the
+relays carry ciphertext they cannot read. Invitations are sealed to the
+invited friend's key alone.
+
+Only the Python standard library is used. The token is never put on a command
+line, in the environment, or in any output.
+
+Commands
+  ember status            where we stand with GitHub (one JSON line)
+  ember login             sign in (JSON lines: code, then done or error)
+  ember logout            forget the token here (the gist stays)
+  ember card USER         does USER have a campfire? (one JSON line)
+  ember run               the live side: JSON commands on stdin, events on stdout
+  ember selftest          check the cryptography against published vectors
+"""
+
+import base64
+import hashlib
+import hmac
+import json
+import os
+import random
+import re
+import secrets
+import socket
+import ssl
+import struct
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+
+APP = "campfire"
+VERSION = "1.0.0"
+CARD_FILE = "campfire.json"
+CLIENT_ID = "Ov23liYpVGDBTsqfRTVw"   # the itscallssh OAuth app, device flow, no secret
+API = os.environ.get("CAMPFIRE_API", "https://api.github.com")
+LOGIN_HOST = os.environ.get("CAMPFIRE_LOGIN", "https://github.com")
+DEFAULT_RELAYS = ["wss://nos.lol", "wss://relay.primal.net", "wss://relay.damus.io"]
+
+KIND_LIVE = 20777     # ephemeral: typing, presence, sparks (relays do not keep them)
+KIND_SAY = 4777       # kept by relays for a day (expiration tag): what was said, focus sessions
+KIND_INVITE = 4778    # kept for a week: a circle key sealed to one friend
+
+SAY_KEEP = 24 * 3600
+INVITE_KEEP = 7 * 24 * 3600
+HISTORY_WINDOW = 6 * 3600
+MAX_TEXT = 280
+MAX_DRAFT = 140
+MAX_CIRCLES = 12
+MAX_MEMBERS = 16
+
+USER_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9]|-[A-Za-z0-9]){0,38}$")
+HEX64 = re.compile(r"^[0-9a-f]{64}$")
+
+
+def state_dir():
+    base = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+    d = os.path.join(base, "omarchy", "campfire")
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    return d
+
+
+STATE = state_dir()
+AUTH = os.path.join(STATE, "auth.json")
+TOKEN = os.path.join(STATE, "token")
+KEY = os.path.join(STATE, "key")
+CIRCLES = os.path.join(STATE, "circles.json")
+CARDS = os.path.join(STATE, "cards.json")
+PP_TOKEN = os.path.join(os.path.dirname(STATE), "paperplanes", "token")
+
+
+def valid_user(u):
+    return isinstance(u, str) and bool(USER_RE.match(u))
+
+
+def put(path, data):
+    """Write a private file atomically."""
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(data)
+    os.replace(tmp, path)
+
+
+def load_json(path, fallback):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return fallback
+
+
+_out = threading.Lock()
+
+
+def emit(obj):
+    line = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+    with _out:
+        sys.stdout.write(line + "\n")
+        sys.stdout.flush()
+
+
+# ---------------------------------------------------------------- secp256k1 / BIP-340
+
+P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
+N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+G = (0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798,
+     0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8)
+
+
+def _jadd(p1, p2):
+    if p1 is None:
+        return p2
+    if p2 is None:
+        return p1
+    x1, y1, z1 = p1
+    x2, y2, z2 = p2
+    z1z1 = z1 * z1 % P
+    z2z2 = z2 * z2 % P
+    u1 = x1 * z2z2 % P
+    u2 = x2 * z1z1 % P
+    s1 = y1 * z2 * z2z2 % P
+    s2 = y2 * z1 * z1z1 % P
+    if u1 == u2:
+        if s1 != s2:
+            return None
+        return _jdbl(p1)
+    h = (u2 - u1) % P
+    r = (s2 - s1) % P
+    hh = h * h % P
+    hhh = h * hh % P
+    v = u1 * hh % P
+    x3 = (r * r - hhh - 2 * v) % P
+    y3 = (r * (v - x3) - s1 * hhh) % P
+    z3 = h * z1 * z2 % P
+    return (x3, y3, z3)
+
+
+def _jdbl(p1):
+    if p1 is None:
+        return None
+    x, y, z = p1
+    if y == 0:
+        return None
+    yy = y * y % P
+    s = 4 * x * yy % P
+    m = 3 * x * x % P
+    x3 = (m * m - 2 * s) % P
+    y3 = (m * (s - x3) - 8 * yy * yy) % P
+    z3 = 2 * y * z % P
+    return (x3, y3, z3)
+
+
+def _affine(p1):
+    if p1 is None:
+        return None
+    x, y, z = p1
+    zi = pow(z, P - 2, P)
+    zi2 = zi * zi % P
+    return (x * zi2 % P, y * zi2 * zi % P)
+
+
+def point_mul(pt, k):
+    k %= N
+    acc = None
+    add = (pt[0], pt[1], 1)
+    while k:
+        if k & 1:
+            acc = _jadd(acc, add)
+        add = _jdbl(add)
+        k >>= 1
+    return _affine(acc)
+
+
+def lift_x(x):
+    if x >= P:
+        return None
+    y2 = (pow(x, 3, P) + 7) % P
+    y = pow(y2, (P + 1) // 4, P)
+    if y * y % P != y2:
+        return None
+    return (x, y if y % 2 == 0 else P - y)
+
+
+def tagged(tag, data):
+    t = hashlib.sha256(tag.encode()).digest()
+    return hashlib.sha256(t + t + data).digest()
+
+
+def i2b(i):
+    return i.to_bytes(32, "big")
+
+
+def b2i(b):
+    return int.from_bytes(b, "big")
+
+
+def pubkey(sk):
+    return i2b(point_mul(G, b2i(sk))[0])
+
+
+def schnorr_sign(msg, sk, aux=None):
+    d0 = b2i(sk)
+    if not 1 <= d0 < N:
+        raise ValueError("bad key")
+    pt = point_mul(G, d0)
+    d = d0 if pt[1] % 2 == 0 else N - d0
+    aux = aux if aux is not None else secrets.token_bytes(32)
+    t = bytes(a ^ b for a, b in zip(i2b(d), tagged("BIP0340/aux", aux)))
+    k0 = b2i(tagged("BIP0340/nonce", t + i2b(pt[0]) + msg)) % N
+    if k0 == 0:
+        raise ValueError("bad nonce")
+    r = point_mul(G, k0)
+    k = k0 if r[1] % 2 == 0 else N - k0
+    e = b2i(tagged("BIP0340/challenge", i2b(r[0]) + i2b(pt[0]) + msg)) % N
+    return i2b(r[0]) + i2b((k + e * d) % N)
+
+
+def schnorr_verify(msg, pub, sig):
+    if len(pub) != 32 or len(sig) != 64:
+        return False
+    pt = lift_x(b2i(pub))
+    r = b2i(sig[:32])
+    s = b2i(sig[32:])
+    if pt is None or r >= P or s >= N:
+        return False
+    e = b2i(tagged("BIP0340/challenge", sig[:32] + pub + msg)) % N
+    a = point_mul(G, s)
+    b = point_mul(pt, N - e)
+    if a is None or b is None:
+        rr = a or b
+    else:
+        rr = _affine(_jadd((a[0], a[1], 1), (b[0], b[1], 1)))
+    return rr is not None and rr[1] % 2 == 0 and rr[0] == r
+
+
+def ecdh(sk, pub_x):
+    """Shared secret with a friend: the x of our key times theirs."""
+    pt = lift_x(b2i(pub_x))
+    if pt is None:
+        raise ValueError("bad pubkey")
+    return i2b(point_mul(pt, b2i(sk))[0])
+
+
+# ---------------------------------------------------------------- ChaCha20 + HMAC seal
+
+def _rotl(v, c):
+    return ((v << c) & 0xFFFFFFFF) | (v >> (32 - c))
+
+
+def _qr(s, a, b, c, d):
+    s[a] = (s[a] + s[b]) & 0xFFFFFFFF; s[d] = _rotl(s[d] ^ s[a], 16)
+    s[c] = (s[c] + s[d]) & 0xFFFFFFFF; s[b] = _rotl(s[b] ^ s[c], 12)
+    s[a] = (s[a] + s[b]) & 0xFFFFFFFF; s[d] = _rotl(s[d] ^ s[a], 8)
+    s[c] = (s[c] + s[d]) & 0xFFFFFFFF; s[b] = _rotl(s[b] ^ s[c], 7)
+
+
+def chacha20(key, nonce, data, counter=1):
+    const = [0x61707865, 0x3320646E, 0x79622D32, 0x6B206574]
+    kw = list(struct.unpack("<8L", key))
+    nw = list(struct.unpack("<3L", nonce))
+    out = bytearray()
+    for block in range(0, len(data), 64):
+        st = const + kw + [(counter + block // 64) & 0xFFFFFFFF] + nw
+        w = st[:]
+        for _ in range(10):
+            _qr(w, 0, 4, 8, 12); _qr(w, 1, 5, 9, 13); _qr(w, 2, 6, 10, 14); _qr(w, 3, 7, 11, 15)
+            _qr(w, 0, 5, 10, 15); _qr(w, 1, 6, 11, 12); _qr(w, 2, 7, 8, 13); _qr(w, 3, 4, 9, 14)
+        ks = struct.pack("<16L", *[(w[i] + st[i]) & 0xFFFFFFFF for i in range(16)])
+        chunk = data[block:block + 64]
+        out += bytes(x ^ y for x, y in zip(chunk, ks))
+    return bytes(out)
+
+
+def subkeys(secret, label):
+    enc = hmac.new(secret, ("campfire/v1/enc/" + label).encode(), hashlib.sha256).digest()
+    mac = hmac.new(secret, ("campfire/v1/mac/" + label).encode(), hashlib.sha256).digest()
+    return enc, mac
+
+
+def seal(secret, label, obj):
+    enc, mac = subkeys(secret, label)
+    nonce = secrets.token_bytes(12)
+    body = chacha20(enc, nonce, json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode())
+    tag = hmac.new(mac, nonce + body, hashlib.sha256).digest()[:16]
+    return base64.b64encode(nonce + body + tag).decode()
+
+
+def unseal(secret, label, text):
+    try:
+        raw = base64.b64decode(text, validate=True)
+    except (ValueError, TypeError):
+        return None
+    if len(raw) < 29 or len(raw) > 8192:
+        return None
+    nonce, body, tag = raw[:12], raw[12:-16], raw[-16:]
+    enc, mac = subkeys(secret, label)
+    if not hmac.compare_digest(hmac.new(mac, nonce + body, hashlib.sha256).digest()[:16], tag):
+        return None
+    try:
+        obj = json.loads(chacha20(enc, nonce, body).decode())
+    except (ValueError, UnicodeDecodeError):
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+# ---------------------------------------------------------------- keys and events
+
+def my_key():
+    try:
+        with open(KEY) as f:
+            sk = bytes.fromhex(f.read().strip())
+        if len(sk) == 32 and 1 <= b2i(sk) < N:
+            return sk
+    except (OSError, ValueError):
+        pass
+    while True:
+        sk = secrets.token_bytes(32)
+        if 1 <= b2i(sk) < N:
+            break
+    put(KEY, sk.hex() + "\n")
+    return sk
+
+
+def event_id(ev):
+    ser = json.dumps([0, ev["pubkey"], ev["created_at"], ev["kind"], ev["tags"], ev["content"]],
+                     ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(ser.encode()).hexdigest()
+
+
+def make_event(sk, kind, tags, content, created=None):
+    ev = {"pubkey": pubkey(sk).hex(), "created_at": int(created or time.time()), "kind": kind,
+          "tags": tags, "content": content}
+    ev["id"] = event_id(ev)
+    ev["sig"] = schnorr_sign(bytes.fromhex(ev["id"]), sk).hex()
+    return ev
+
+
+def check_event(ev):
+    try:
+        if not (HEX64.match(ev["id"]) and HEX64.match(ev["pubkey"])):
+            return False
+        if event_id(ev) != ev["id"]:
+            return False
+        return schnorr_verify(bytes.fromhex(ev["id"]), bytes.fromhex(ev["pubkey"]), bytes.fromhex(ev["sig"]))
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def circle_tag(key):
+    return hashlib.sha256(b"campfire:circle:" + key).hexdigest()[:32]
+
+
+def card_proof_msg(user, pub_hex):
+    return hashlib.sha256(("campfire:v1:%s:%s" % (user.lower(), pub_hex)).encode()).digest()
+
+
+# ---------------------------------------------------------------- GitHub
+
+class Http(Exception):
+    def __init__(self, code, body=b""):
+        super().__init__(code)
+        self.code = code
+        self.body = body
+
+
+def read_token():
+    for path in (TOKEN,):
+        try:
+            with open(path) as f:
+                t = f.read().strip()
+            if t:
+                return t
+        except OSError:
+            pass
+    return ""
+
+
+def gh(method, path, body=None, token=None, timeout=15):
+    url = path if path.startswith("http") else API + path
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method)
+    req.add_header("Accept", "application/vnd.github+json")
+    req.add_header("User-Agent", "campfire/" + VERSION)
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    if token:
+        req.add_header("Authorization", "Bearer " + token)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read()
+            return r.status, (json.loads(raw) if raw else None), dict(r.headers)
+    except urllib.error.HTTPError as e:
+        raise Http(e.code, e.read() or b"")
+    except (urllib.error.URLError, socket.timeout, OSError):
+        raise Http(0)
+
+
+def form(url, fields):
+    data = urllib.parse.urlencode(fields).encode()
+    req = urllib.request.Request(url, data=data, method="POST")
+    req.add_header("Accept", "application/json")
+    req.add_header("User-Agent", "campfire/" + VERSION)
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        try:
+            return json.loads(e.read() or b"{}")
+        except ValueError:
+            return {"error": "http_%d" % e.code}
+    except (urllib.error.URLError, socket.timeout, OSError):
+        return {"error": "offline"}
+
+
+import urllib.parse  # noqa: E402  (after the http helpers, kept with them)
+
+
+def whoami(token):
+    status, me, headers = gh("GET", "/user", token=token)
+    scopes = [s.strip() for s in (headers.get("X-OAuth-Scopes") or headers.get("x-oauth-scopes") or "").split(",")]
+    return me.get("login", ""), ("gist" in scopes) or not any(scopes)
+
+
+def find_card_gist(user, token=None):
+    status, gists, _ = gh("GET", "/users/%s/gists?per_page=100" % user, token=token)
+    for g in gists or []:
+        if CARD_FILE in (g.get("files") or {}) and ((g.get("owner") or {}).get("login", "").lower() == user.lower()):
+            return g
+    return None
+
+
+def read_card(user, fresh=False):
+    """The campfire card of USER, checked: the gist is theirs and the key signed their name."""
+    cache = load_json(CARDS, {})
+    hit = cache.get(user.lower())
+    if hit and not fresh and time.time() - hit.get("at", 0) < 3600:
+        return hit.get("card")
+    token = read_token() or None
+    g = find_card_gist(user, token)
+    card = None
+    if g:
+        status, full, _ = gh("GET", "/gists/%s" % g["id"], token=token)
+        if (full.get("owner") or {}).get("login", "").lower() == user.lower():
+            f = (full.get("files") or {}).get(CARD_FILE) or {}
+            try:
+                c = json.loads(f.get("content") or "")
+            except ValueError:
+                c = None
+            if (isinstance(c, dict) and c.get("app") == APP and c.get("v") == 1
+                    and str(c.get("user", "")).lower() == user.lower()):
+                keys = []
+                for k in (c.get("keys") or [])[:8]:
+                    if (isinstance(k, dict) and HEX64.match(str(k.get("pub", "")))
+                            and re.match(r"^[0-9a-f]{128}$", str(k.get("proof", "")))
+                            and schnorr_verify(card_proof_msg(user, k["pub"]), bytes.fromhex(k["pub"]),
+                                               bytes.fromhex(k["proof"]))):
+                        keys.append(k["pub"])
+                if keys:
+                    card = {"user": full["owner"]["login"], "keys": keys, "gist": g["id"]}
+    cache[user.lower()] = {"at": time.time(), "card": card}
+    if len(cache) > 400:
+        for k in sorted(cache, key=lambda k: cache[k].get("at", 0))[:100]:
+            cache.pop(k, None)
+    put(CARDS, json.dumps(cache))
+    return card
+
+
+def publish_card(token, user):
+    sk = my_key()
+    pub = pubkey(sk).hex()
+    entry = {"pub": pub, "proof": schnorr_sign(card_proof_msg(user, pub), sk).hex()}
+    g = find_card_gist(user, token)
+    keys = [entry]
+    if g:
+        status, full, _ = gh("GET", "/gists/%s" % g["id"], token=token)
+        try:
+            old = json.loads(((full.get("files") or {}).get(CARD_FILE) or {}).get("content") or "{}")
+        except ValueError:
+            old = {}
+        for k in (old.get("keys") or []):
+            if isinstance(k, dict) and k.get("pub") != pub and HEX64.match(str(k.get("pub", ""))):
+                keys.append({"pub": k["pub"], "proof": str(k.get("proof", ""))})
+        keys = keys[:8]
+    card = {"app": APP, "v": 1, "user": user, "keys": keys, "version": VERSION,
+            "get": "https://github.com/itscallssh/omarchy-campfire"}
+    body = {"description": "Campfire card: lets friends check this GitHub name by the fire",
+            "files": {CARD_FILE: {"content": json.dumps(card, indent=2)}}}
+    if g:
+        gh("PATCH", "/gists/%s" % g["id"], body, token=token)
+    else:
+        body["public"] = True
+        gh("POST", "/gists", body, token=token)
+
+
+# ---------------------------------------------------------------- commands: GitHub side
+
+def cmd_status():
+    auth = load_json(AUTH, {})
+    token = read_token()
+    if not token:
+        emit({"event": "status", "state": "signedout", "pp": os.path.exists(PP_TOKEN)})
+        return
+    try:
+        user, ok = whoami(token)
+    except Http as e:
+        if e.code == 401:
+            os.remove(TOKEN)
+            emit({"event": "status", "state": "signedout", "reason": "revoked", "pp": os.path.exists(PP_TOKEN)})
+        else:
+            emit({"event": "status", "state": "offline", "user": auth.get("user", "")})
+        return
+    if not ok:
+        emit({"event": "status", "state": "signedout", "reason": "noscope"})
+        return
+    if user != auth.get("user") or time.time() - auth.get("published", 0) > 86400:
+        try:
+            publish_card(token, user)
+            auth = {"user": user, "via": auth.get("via", "device"), "published": int(time.time())}
+            put(AUTH, json.dumps(auth))
+        except Http:
+            pass
+    emit({"event": "status", "state": "linked", "user": user, "via": auth.get("via", "device"),
+          "pub": pubkey(my_key()).hex()})
+
+
+def finish(token, via):
+    try:
+        user, ok = whoami(token)
+    except Http as e:
+        emit({"event": "error", "reason": "offline" if e.code == 0 else "failed"})
+        return False
+    if not ok:
+        emit({"event": "error", "reason": "noscope"})
+        return False
+    put(TOKEN, token + "\n")
+    try:
+        publish_card(token, user)
+    except Http as e:
+        emit({"event": "error", "reason": "offline" if e.code == 0 else "failed"})
+        return False
+    put(AUTH, json.dumps({"user": user, "via": via, "published": int(time.time())}))
+    emit({"event": "done", "user": user, "via": via})
+    return True
+
+
+def cmd_login(source):
+    # 1) Paper Planes already holds a gist token on this computer: offer to reuse it.
+    if source == "paperplanes":
+        try:
+            with open(PP_TOKEN) as f:
+                t = f.read().strip()
+        except OSError:
+            t = ""
+        if t and finish(t, "paperplanes"):
+            return
+        if t:
+            return
+    # 2) The device flow: a short code to type at github.com/login/device.
+    r = form(LOGIN_HOST + "/login/device/code", {"client_id": CLIENT_ID, "scope": "gist"})
+    if r.get("error"):
+        emit({"event": "error", "reason": "offline" if r["error"] == "offline" else "app"})
+        return
+    code, uri = r.get("user_code", ""), r.get("verification_uri", "https://github.com/login/device")
+    interval = max(5, int(r.get("interval", 5)))
+    if not re.match(r"^[A-Z0-9-]{4,16}$", code) or not uri.startswith("https://github.com/"):
+        emit({"event": "error", "reason": "app"})
+        return
+    emit({"event": "code", "code": code, "url": uri})
+    deadline = time.time() + min(int(r.get("expires_in", 900)), 900)
+    while time.time() < deadline:
+        time.sleep(interval)
+        t = form(LOGIN_HOST + "/login/oauth/access_token",
+                 {"client_id": CLIENT_ID, "device_code": r.get("device_code", ""),
+                  "grant_type": "urn:ietf:params:oauth:grant-type:device_code"})
+        err = t.get("error")
+        if t.get("access_token"):
+            finish(t["access_token"], "device")
+            return
+        if err == "slow_down":
+            interval += 5
+        elif err == "authorization_pending" or err == "offline":
+            continue
+        else:
+            emit({"event": "error", "reason": "denied" if err == "access_denied" else "expired" if err == "expired_token" else "failed"})
+            return
+    emit({"event": "error", "reason": "expired"})
+
+
+def cmd_logout():
+    for p in (TOKEN, AUTH):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+    emit({"event": "status", "state": "signedout"})
+
+
+def cmd_card(user):
+    if not valid_user(user):
+        emit({"event": "card", "user": user, "state": "nouser"})
+        return
+    try:
+        c = read_card(user, fresh=True)
+    except Http as e:
+        emit({"event": "card", "user": user, "state": "nouser" if e.code == 404 else "offline"})
+        return
+    emit({"event": "card", "user": c["user"] if c else user, "state": "yes" if c else "nocamp"})
+
+
+# ---------------------------------------------------------------- WebSocket, standard library only
+
+class WebSocket:
+    def __init__(self, url, timeout=10):
+        m = re.match(r"^(wss?)://([^/:]+)(?::(\d+))?(/.*)?$", url)
+        if not m:
+            raise OSError("bad url")
+        scheme, host, port, path = m.group(1), m.group(2), m.group(3), m.group(4) or "/"
+        port = int(port or (443 if scheme == "wss" else 80))
+        sock = socket.create_connection((host, port), timeout=timeout)
+        if scheme == "wss":
+            sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
+        key = base64.b64encode(secrets.token_bytes(16)).decode()
+        sock.sendall(("GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                      "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\nUser-Agent: campfire/%s\r\n\r\n"
+                      % (path, host, key, VERSION)).encode())
+        head = b""
+        while b"\r\n\r\n" not in head:
+            chunk = sock.recv(1024)
+            if not chunk:
+                raise OSError("closed during handshake")
+            head += chunk
+            if len(head) > 16384:
+                raise OSError("handshake too long")
+        head, self.buf = head.split(b"\r\n\r\n", 1)
+        lines = head.decode("latin-1").split("\r\n")
+        if " 101 " not in lines[0] + " ":
+            raise OSError("handshake refused: " + lines[0][:60])
+        want = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+        accept = ""
+        for ln in lines[1:]:
+            if ln.lower().startswith("sec-websocket-accept:"):
+                accept = ln.split(":", 1)[1].strip()
+        if accept != want:
+            raise OSError("bad accept")
+        self.sock = sock
+        self.wlock = threading.Lock()
+        sock.settimeout(None)
+
+    def _recv(self, n):
+        while len(self.buf) < n:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise OSError("closed")
+            self.buf += chunk
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+
+    def send(self, text, opcode=1):
+        data = text.encode() if isinstance(text, str) else text
+        head = bytearray([0x80 | opcode])
+        n = len(data)
+        if n < 126:
+            head.append(0x80 | n)
+        elif n < 65536:
+            head.append(0x80 | 126)
+            head += struct.pack(">H", n)
+        else:
+            head.append(0x80 | 127)
+            head += struct.pack(">Q", n)
+        mask = secrets.token_bytes(4)
+        head += mask
+        body = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+        with self.wlock:
+            self.sock.sendall(bytes(head) + body)
+
+    def recv(self):
+        """The next text message, answering pings on the way."""
+        parts = []
+        while True:
+            b0, b1 = self._recv(2)
+            op = b0 & 0x0F
+            n = b1 & 0x7F
+            if n == 126:
+                n = struct.unpack(">H", self._recv(2))[0]
+            elif n == 127:
+                n = struct.unpack(">Q", self._recv(8))[0]
+            if n > 4 * 1024 * 1024:
+                raise OSError("frame too large")
+            mask = self._recv(4) if b1 & 0x80 else None
+            data = self._recv(n)
+            if mask:
+                data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+            if op == 9:
+                self.send(data, 10)
+                continue
+            if op == 10:
+                continue
+            if op == 8:
+                raise OSError("closed by relay")
+            parts.append(data)
+            if b0 & 0x80:
+                return b"".join(parts).decode("utf-8", "replace")
+
+    def close(self):
+        try:
+            self.send(b"", 8)
+        except OSError:
+            pass
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------- the live side
+
+class Camp:
+    """One process per session: keeps the relays, the circles and the cards."""
+
+    def __init__(self, user, relays):
+        self.user = user
+        self.sk = my_key()
+        self.pub = pubkey(self.sk).hex()
+        self.relays = relays
+        self.conns = {}
+        self.lock = threading.RLock()
+        self.seen = {}
+        self.circles = self.load_circles()
+        self.who = {}            # pubkey -> github user (verified), or "" while checking
+        self.pending = set()
+        self.last_live = 0.0
+        self.rate = {}
+        self.presence = {"state": "here"}
+        self.stop = False
+        self.invites = {}
+
+    # circles ------------------------------------------------------------
+    def load_circles(self):
+        raw = load_json(CIRCLES, {})
+        out = {}
+        for cid, c in (raw.get("circles") or {}).items():
+            try:
+                key = bytes.fromhex(c["key"])
+                if len(key) == 32 and circle_tag(key) == cid:
+                    out[cid] = {"key": key, "name": str(c.get("name", ""))[:40],
+                                "members": [m for m in c.get("members", []) if valid_user(m)][:MAX_MEMBERS],
+                                "owner": c.get("owner", ""), "joined": c.get("joined", 0)}
+            except (KeyError, ValueError, TypeError):
+                pass
+        self.active = raw.get("active") if raw.get("active") in out else (next(iter(out), ""))
+        return out
+
+    def save_circles(self):
+        data = {"active": self.active, "circles": {
+            cid: {"key": c["key"].hex(), "name": c["name"], "members": c["members"], "owner": c["owner"],
+                  "joined": c["joined"]} for cid, c in self.circles.items()}}
+        put(CIRCLES, json.dumps(data))
+
+    def emit_circles(self):
+        emit({"ev": "circles", "active": self.active, "circles": [
+            {"id": cid, "name": c["name"], "members": c["members"], "owner": c["owner"]}
+            for cid, c in sorted(self.circles.items(), key=lambda kv: kv[1]["joined"])]})
+
+    # relays -------------------------------------------------------------
+    def start(self):
+        for url in self.relays:
+            threading.Thread(target=self.relay_loop, args=(url,), daemon=True).start()
+        threading.Thread(target=self.heartbeat, daemon=True).start()
+        self.emit_circles()
+
+    def filters(self):
+        tags = list(self.circles)
+        since = int(time.time()) - HISTORY_WINDOW
+        f = [{"kinds": [KIND_INVITE], "#p": [self.pub], "since": int(time.time()) - INVITE_KEEP}]
+        if tags:
+            f.append({"kinds": [KIND_SAY], "#t": tags, "since": since, "limit": 300})
+            f.append({"kinds": [KIND_LIVE], "#t": tags, "since": int(time.time()) - 60})
+        return f
+
+    def resubscribe(self):
+        with self.lock:
+            conns = list(self.conns.values())
+        for ws in conns:
+            try:
+                ws.send(json.dumps(["REQ", "camp", *self.filters()]))
+            except OSError:
+                pass
+
+    def relay_loop(self, url):
+        delay = 2
+        while not self.stop:
+            ws = None
+            try:
+                ws = WebSocket(url)
+                with self.lock:
+                    self.conns[url] = ws
+                emit({"ev": "relay", "url": url, "up": True, "count": len(self.conns)})
+                ws.send(json.dumps(["REQ", "camp", *self.filters()]))
+                delay = 2
+                while not self.stop:
+                    msg = ws.recv()
+                    try:
+                        m = json.loads(msg)
+                    except ValueError:
+                        continue
+                    if isinstance(m, list) and len(m) >= 3 and m[0] == "EVENT" and isinstance(m[2], dict):
+                        self.on_event(m[2])
+                    elif isinstance(m, list) and len(m) >= 3 and m[0] == "OK" and m[2] is False:
+                        emit({"ev": "relay", "url": url, "up": True, "refused": str(m[3] if len(m) > 3 else "")[:80]})
+            except OSError:
+                pass
+            finally:
+                with self.lock:
+                    if self.conns.get(url) is ws:
+                        self.conns.pop(url, None)
+                    count = len(self.conns)
+                if ws:
+                    ws.close()
+                emit({"ev": "relay", "url": url, "up": False, "count": count})
+            time.sleep(delay + random.random())
+            delay = min(delay * 2, 120)
+
+    def publish(self, ev):
+        with self.lock:
+            conns = list(self.conns.values())
+        sent = 0
+        for ws in conns:
+            try:
+                ws.send(json.dumps(["EVENT", ev]))
+                sent += 1
+            except OSError:
+                pass
+        self.seen[ev["id"]] = time.time()
+        return sent
+
+    # cards ----------------------------------------------------------------
+    def resolve(self, pub, claimed):
+        """Is this key one of CLAIMED's campfire keys? Checked once, then cached."""
+        if pub == self.pub:
+            return self.user
+        hit = self.who.get(pub)
+        if hit:
+            return hit
+        if not valid_user(claimed) or (pub, claimed.lower()) in self.pending:
+            return ""
+        self.pending.add((pub, claimed.lower()))
+
+        def check():
+            try:
+                card = read_card(claimed)
+                if card and pub not in card["keys"]:
+                    card = read_card(claimed, fresh=True)
+                if card and pub in card["keys"]:
+                    self.who[pub] = card["user"]
+                    emit({"ev": "verified", "user": card["user"]})
+            except Http:
+                pass
+            finally:
+                self.pending.discard((pub, claimed.lower()))
+        threading.Thread(target=check, daemon=True).start()
+        return ""
+
+    # incoming -------------------------------------------------------------
+    def on_event(self, ev):
+        eid = ev.get("id")
+        if not isinstance(eid, str) or eid in self.seen:
+            return
+        if not check_event(ev):
+            return
+        self.seen[eid] = time.time()
+        if len(self.seen) > 5000:
+            cut = time.time() - 3600
+            self.seen = {k: v for k, v in self.seen.items() if v > cut}
+        tags = {t[0]: t[1] for t in ev.get("tags", []) if isinstance(t, list) and len(t) >= 2 and isinstance(t[0], str)}
+        kind = ev.get("kind")
+        now = time.time()
+        if ev.get("created_at", 0) > now + 120:
+            return
+        if kind == KIND_INVITE and tags.get("p") == self.pub:
+            self.on_invite(ev)
+            return
+        cid = tags.get("t", "")
+        c = self.circles.get(cid)
+        if not c:
+            return
+        body = unseal(c["key"], cid, ev.get("content", ""))
+        if not body:
+            return
+        claimed = str(body.get("u", ""))
+        user = self.resolve(ev["pubkey"], claimed)
+        verified = bool(user)
+        user = user or claimed
+        if not valid_user(user):
+            return
+        if not verified and any(u.lower() == user.lower() for p, u in self.who.items() if p != ev["pubkey"]):
+            return       # someone in the circle using a name whose key we already know
+        if user.lower() == self.user.lower() and ev["pubkey"] != self.pub and not verified:
+            return       # someone in the circle pretending to be us
+        if ev["pubkey"] == self.pub and kind == KIND_LIVE:
+            return
+        if user not in c["members"] and len(c["members"]) < MAX_MEMBERS:
+            c["members"].append(user)
+            self.save_circles()
+            self.emit_circles()
+        if kind == KIND_LIVE and now - ev.get("created_at", 0) > 90:
+            return
+        if not self.under_rate(ev["pubkey"]):
+            return
+        t = str(body.get("t", ""))
+        base = {"circle": cid, "user": user, "verified": verified, "ts": ev.get("created_at", 0),
+                "mine": ev["pubkey"] == self.pub, "id": eid[:16]}
+        if t == "type":
+            emit(dict(base, ev="typing", text=str(body.get("x", ""))[:MAX_DRAFT]))
+        elif t == "say":
+            emit(dict(base, ev="say", text=str(body.get("x", ""))[:MAX_TEXT]))
+        elif t == "here":
+            emit(dict(base, ev="presence", state=str(body.get("s", "here"))[:12],
+                      song=str(body.get("m", ""))[:80], focus=int(body.get("f", 0) or 0)))
+        elif t == "spark":
+            emit(dict(base, ev="spark", kind=str(body.get("k", "spark"))[:12]))
+        elif t == "focus":
+            emit(dict(base, ev="focus", action=str(body.get("a", ""))[:8],
+                      start=int(body.get("st", 0) or 0), minutes=max(1, min(180, int(body.get("min", 25) or 25)))))
+        elif t == "log":
+            emit(dict(base, ev="log"))
+        elif t == "bye":
+            emit(dict(base, ev="presence", state="away", song="", focus=0))
+
+    def under_rate(self, pub):
+        now = time.time()
+        bucket = [t for t in self.rate.get(pub, []) if now - t < 10]
+        if len(bucket) >= 60:
+            self.rate[pub] = bucket
+            return False
+        bucket.append(now)
+        self.rate[pub] = bucket
+        return True
+
+    def on_invite(self, ev):
+        try:
+            secret = ecdh(self.sk, bytes.fromhex(ev["pubkey"]))
+        except ValueError:
+            return
+        body = unseal(secret, "invite", ev.get("content", ""))
+        if not body:
+            return
+        try:
+            key = bytes.fromhex(str(body.get("k", "")))
+        except ValueError:
+            return
+        if len(key) != 32:
+            return
+        cid = circle_tag(key)
+        sender = str(body.get("u", ""))
+        if not valid_user(sender) or str(body.get("to", "")).lower() != self.user.lower():
+            return
+        if cid in self.circles:
+            return
+        name = str(body.get("n", ""))[:40]
+        members = [m for m in body.get("m", []) if valid_user(m)][:MAX_MEMBERS]
+
+        def check():
+            user = self.who.get(ev["pubkey"])
+            if not user:
+                try:
+                    card = read_card(sender)
+                    if card and ev["pubkey"] not in card["keys"]:
+                        card = read_card(sender, fresh=True)
+                except Http:
+                    card = None
+                if not card or ev["pubkey"] not in card["keys"]:
+                    return
+                user = card["user"]
+                self.who[ev["pubkey"]] = user
+            self.invites[cid] = {"key": key, "name": name, "members": members, "from": user}
+            emit({"ev": "invite", "circle": cid, "from": user, "name": name, "members": members,
+                  "ts": ev.get("created_at", 0)})
+        threading.Thread(target=check, daemon=True).start()
+
+
+
+    # outgoing ---------------------------------------------------------------
+    def send_circle(self, cid, kind, body, keep=None):
+        c = self.circles.get(cid)
+        if not c:
+            return
+        body = dict(body, u=self.user)
+        tags = [["t", cid]]
+        if keep:
+            tags.append(["expiration", str(int(time.time()) + keep)])
+        ev = make_event(self.sk, kind, tags, seal(c["key"], cid, body))
+        sent = self.publish(ev)
+        return ev, sent
+
+    def heartbeat(self):
+        while not self.stop:
+            for cid in list(self.circles):
+                self.send_presence(cid)
+            time.sleep(30)
+
+    def send_presence(self, cid):
+        p = self.presence
+        self.send_circle(cid, KIND_LIVE, {"t": "here", "s": p.get("state", "here"), "m": p.get("song", ""),
+                                          "f": p.get("focus", 0)})
+
+    def handle(self, cmd):
+        op = cmd.get("op")
+        cid = cmd.get("circle") or self.active
+        if op == "create":
+            if len(self.circles) >= MAX_CIRCLES:
+                emit({"ev": "error", "reason": "toomany"})
+                return
+            key = secrets.token_bytes(32)
+            cid = circle_tag(key)
+            self.circles[cid] = {"key": key, "name": str(cmd.get("name", ""))[:40] or "%s's fire" % self.user,
+                                 "members": [self.user], "owner": self.user, "joined": int(time.time())}
+            self.active = cid
+            self.save_circles()
+            self.emit_circles()
+            self.resubscribe()
+            self.send_presence(cid)
+        elif op == "invite":
+            self.invite(cid, str(cmd.get("user", "")))
+        elif op == "accept":
+            inv = self.invites.pop(cmd.get("circle", ""), None)
+            if not inv:
+                return
+            cid = circle_tag(inv["key"])
+            members = inv["members"] + [self.user] if self.user not in inv["members"] else inv["members"]
+            self.circles[cid] = {"key": inv["key"], "name": inv["name"], "members": members[:MAX_MEMBERS],
+                                 "owner": inv["from"], "joined": int(time.time())}
+            self.active = cid
+            self.save_circles()
+            self.emit_circles()
+            self.resubscribe()
+            self.send_circle(cid, KIND_SAY, {"t": "log"}, keep=SAY_KEEP)
+            self.send_presence(cid)
+        elif op == "decline":
+            self.invites.pop(cmd.get("circle", ""), None)
+        elif op == "leave":
+            if cid in self.circles:
+                self.send_circle(cid, KIND_LIVE, {"t": "bye"})
+                self.circles.pop(cid)
+                if self.active == cid:
+                    self.active = next(iter(self.circles), "")
+                self.save_circles()
+                self.emit_circles()
+                self.resubscribe()
+        elif op == "switch":
+            if cid in self.circles:
+                self.active = cid
+                self.save_circles()
+                self.emit_circles()
+        elif op == "type":
+            self.send_circle(cid, KIND_LIVE, {"t": "type", "x": str(cmd.get("text", ""))[:MAX_DRAFT]})
+        elif op == "say":
+            text = str(cmd.get("text", "")).strip()[:MAX_TEXT]
+            if text:
+                r = self.send_circle(cid, KIND_SAY, {"t": "say", "x": text}, keep=SAY_KEEP)
+                if r:
+                    emit({"ev": "say", "circle": cid, "user": self.user, "verified": True, "mine": True,
+                          "text": text, "ts": r[0]["created_at"], "id": r[0]["id"][:16], "sent": r[1]})
+        elif op == "spark":
+            k = str(cmd.get("kind", "spark"))
+            if re.match(r"^[a-z]{1,12}$", k):
+                self.send_circle(cid, KIND_LIVE, {"t": "spark", "k": k})
+        elif op == "presence":
+            self.presence = {"state": str(cmd.get("state", "here"))[:12], "song": str(cmd.get("song", ""))[:80],
+                             "focus": int(cmd.get("focus", 0) or 0)}
+            for c in list(self.circles):
+                self.send_presence(c)
+        elif op == "focus":
+            a = cmd.get("action")
+            if a in ("start", "stop"):
+                self.send_circle(cid, KIND_SAY, {"t": "focus", "a": a, "st": int(time.time()),
+                                                 "min": max(1, min(180, int(cmd.get("minutes", 25) or 25)))},
+                                 keep=SAY_KEEP)
+        elif op == "circles":
+            self.emit_circles()
+        elif op == "quit":
+            for c in list(self.circles):
+                self.send_circle(c, KIND_LIVE, {"t": "bye"})
+            self.stop = True
+
+    def invite(self, cid, user):
+        c = self.circles.get(cid)
+        if not c or not valid_user(user):
+            emit({"ev": "invited", "user": user, "state": "nouser"})
+            return
+
+        def go():
+            try:
+                card = read_card(user, fresh=True)
+            except Http as e:
+                emit({"ev": "invited", "user": user, "state": "nouser" if e.code == 404 else "offline"})
+                return
+            if not card:
+                emit({"ev": "invited", "user": user, "state": "nocamp"})
+                return
+            members = c["members"] if user in c["members"] else (c["members"] + [card["user"]])
+            sent = 0
+            for k in card["keys"]:
+                try:
+                    secret = ecdh(self.sk, bytes.fromhex(k))
+                except ValueError:
+                    continue
+                body = {"k": c["key"].hex(), "n": c["name"], "m": members[:MAX_MEMBERS], "u": self.user,
+                        "to": card["user"]}
+                ev = make_event(self.sk, KIND_INVITE, [["p", k], ["expiration", str(int(time.time()) + INVITE_KEEP)]],
+                                seal(secret, "invite", body))
+                sent += self.publish(ev)
+            if card["user"] not in c["members"] and len(c["members"]) < MAX_MEMBERS:
+                c["members"].append(card["user"])
+                self.save_circles()
+                self.emit_circles()
+            emit({"ev": "invited", "user": card["user"], "state": "sent" if sent else "offline"})
+        threading.Thread(target=go, daemon=True).start()
+
+
+def cmd_run():
+    auth = load_json(AUTH, {})
+    user = auth.get("user", "")
+    if not valid_user(user) or not read_token():
+        emit({"ev": "error", "reason": "signedout"})
+        return
+    relays = [r for r in (os.environ.get("CAMPFIRE_RELAYS", "").split() or DEFAULT_RELAYS)
+              if re.match(r"^wss?://[A-Za-z0-9.-]+(:\d+)?(/[^\s]*)?$", r)][:6]
+    camp = Camp(user, relays)
+    camp.start()
+    emit({"ev": "ready", "user": user, "pub": camp.pub})
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            cmd = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(cmd, dict):
+            try:
+                camp.handle(cmd)
+            except Exception as e:  # keep the fire going; report and carry on
+                emit({"ev": "error", "reason": "internal", "detail": type(e).__name__})
+        if camp.stop:
+            break
+    camp.stop = True
+    time.sleep(0.3)
+
+
+# ---------------------------------------------------------------- self test
+
+def cmd_selftest():
+    ok = True
+    # BIP-340 vector 0
+    sk = bytes.fromhex("00" * 31 + "03")
+    want_pub = "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9"
+    want_sig = ("e907831f80848d1069a5371b402410364bdf1c5f8307b0084c55f1ce2dca8215"
+                "25f66a4a85ea8b71e482a74f382d2ce5ebeee8fdb2172f477df4900d310536c0")
+    ok &= pubkey(sk).hex() == want_pub
+    ok &= schnorr_sign(bytes(32), sk, bytes(32)).hex() == want_sig
+    ok &= schnorr_verify(bytes(32), bytes.fromhex(want_pub), bytes.fromhex(want_sig))
+    ok &= not schnorr_verify(b"\x01" + bytes(31), bytes.fromhex(want_pub), bytes.fromhex(want_sig))
+    # RFC 8439 2.4.2
+    key = bytes(range(32))
+    nonce = bytes.fromhex("000000000000004a00000000")
+    pt = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
+    ok &= chacha20(key, nonce, pt).hex().startswith("6e2e359a2568f98041ba0728dd0d6981")
+    # ECDH agrees both ways
+    a, b = secrets.token_bytes(32), secrets.token_bytes(32)
+    ok &= ecdh(a, pubkey(b)) == ecdh(b, pubkey(a))
+    k = secrets.token_bytes(32)
+    box = seal(k, "x", {"t": "say", "x": "سلام"})
+    ok &= unseal(k, "x", box) == {"t": "say", "x": "سلام"}
+    ok &= unseal(k, "y", box) is None
+    ev = make_event(a, KIND_SAY, [["t", "ab"]], "hi")
+    ok &= check_event(ev)
+    ev2 = dict(ev, content="hj")
+    ok &= not check_event(ev2)
+    emit({"event": "selftest", "ok": bool(ok)})
+    sys.exit(0 if ok else 1)
+
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else ""
+    if cmd == "status":
+        cmd_status()
+    elif cmd == "login":
+        cmd_login(argv[2] if len(argv) > 2 else "")
+    elif cmd == "logout":
+        cmd_logout()
+    elif cmd == "card" and len(argv) > 2:
+        cmd_card(argv[2])
+    elif cmd == "run":
+        cmd_run()
+    elif cmd == "selftest":
+        cmd_selftest()
+    else:
+        sys.stderr.write(__doc__)
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv)
+    except KeyboardInterrupt:
+        pass
