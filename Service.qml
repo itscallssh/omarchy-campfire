@@ -5,6 +5,7 @@ import Quickshell.Wayland
 import Quickshell.Hyprland
 import qs.Commons
 import qs.Commons as Commons
+import "Fire.js" as Fire
 
 // Campfire. A small fire on your desktop with your friends sitting around it.
 // What someone types appears above their head as they type it; a click on the
@@ -149,6 +150,118 @@ Item {
   property string inviteName: ""
   property int rev: 0
   property real clock: 0            // scene seconds, advanced by the scene while it runs
+  property var waves: ({})          // user -> scene second they waved
+
+  // ---------------------------------------------------------------- games round the fire
+  readonly property int cardCount: 48
+  readonly property real roastBurn: 1.45 // a marshmallow left this long (toast units) falls in
+  readonly property real roastSecs: 16   // seconds from raw to charcoal
+  property var roasts: ({})         // user -> wall second they put a marshmallow in
+  property var tosses: ({})         // user -> scene second they threw a log
+  property var logTimes: []         // wall seconds logs went on (the fire grows, then settles)
+  property var pops: ({})           // user -> {kind, n, at}: a die, a coin, a verdict over their head
+  property var card: null           // {n, by, at}: the question card over the fire
+  property var recentCards: []
+  function wallNow() { return Date.now() / 1000 }
+  function toastOf(name) {
+    var st = roasts[String(name).toLowerCase()]
+    return st === undefined ? null : Math.max(0, (wallNow() - st) / roastSecs)
+  }
+  // logs on in the last ten minutes, and how much warmer that makes the fire
+  function logsNow(wall) {
+    var n = 0
+    for (var i = 0; i < logTimes.length; i++) if (wall - logTimes[i] < 600) n++
+    return n
+  }
+  function warmthNow(wall) {
+    var w = 0
+    for (var i = 0; i < logTimes.length; i++) w += 0.22 * Math.exp(-(wall - logTimes[i]) / 300)
+    return Math.min(0.6, w)
+  }
+  readonly property bool roasting: roasts[user.toLowerCase()] !== undefined
+  function roast() {
+    if (!active) return
+    var me = user.toLowerCase()
+    if (roasts[me] !== undefined) return eat()
+    var r = Object.assign({}, roasts); r[me] = wallNow(); roasts = r
+    send({ op: "play", circle: active, game: "mallow", action: "start" })
+  }
+  function eat() {
+    var me = user.toLowerCase(), k = toastOf(me)
+    if (k === null) return
+    endRoast(me)
+    var n = Math.round(Math.min(k, 1.2) * 100)
+    showPop(user, "mallow", n)
+    note(user, "mallow", n, true)
+    send({ op: "play", circle: active, game: "mallow", action: "eat", n: n })
+  }
+  function endRoast(key) { var r = Object.assign({}, roasts); delete r[key]; roasts = r }
+  Timer {
+    // only while your own marshmallow is in the fire: it falls in if you forget it
+    interval: 250
+    repeat: true
+    running: root.roasting
+    onTriggered: {
+      var k = root.toastOf(root.user)
+      if (k !== null && k > root.roastBurn) {
+        root.endRoast(root.user.toLowerCase())
+        root.showPop(root.user, "drop", 0)
+        root.note(root.user, "drop", 0, true)
+        root.send({ op: "play", circle: root.active, game: "mallow", action: "drop" })
+      }
+    }
+  }
+  function throwLog() {
+    if (!active) return
+    tossLocal(user)
+    send({ op: "play", circle: active, game: "log" })
+  }
+  function tossLocal(name) {
+    var t = Object.assign({}, tosses); t[String(name).toLowerCase()] = clock; tosses = t
+    logTimes = logTimes.filter(function(x) { return root.wallNow() - x < 900 }).concat([wallNow()])
+    note(name, "log", 0, name === user)
+    Qt.callLater(function() { root.kindle(1) })
+  }
+  function roll() {
+    if (!active) return
+    var n = 1 + Math.floor(Math.random() * 6)
+    showPop(user, "roll", n); note(user, "roll", n, true)
+    send({ op: "play", circle: active, game: "roll", n: n })
+  }
+  function flip() {
+    if (!active) return
+    var n = Math.random() < 0.5 ? 0 : 1
+    showPop(user, "coin", n); note(user, "coin", n, true)
+    send({ op: "play", circle: active, game: "coin", n: n })
+  }
+  function drawCard() {
+    if (!active) return
+    var n, guard = 0
+    do { n = Math.floor(Math.random() * cardCount) } while (recentCards.indexOf(n) >= 0 && guard++ < 40)
+    send({ op: "play", circle: active, game: "card", n: n })
+  }
+  // the shooting star everyone in this circle sees right now, if any
+  function starNow() { return active ? Fire.starNear(active, wallNow()) : null }
+  property real lastWish: 0
+  function wish() {
+    var st = starNow()
+    if (!st || lastWish >= st.start) return
+    lastWish = st.start
+    addBurst("star", user)
+    note(user, "wish", 0, true)
+    send({ op: "play", circle: active, game: "wish" })
+  }
+  function showPop(name, kind, n) {
+    var p = Object.assign({}, pops); p[String(name).toLowerCase()] = { kind: kind, n: n, at: Date.now() }; pops = p
+  }
+  // a line in the chat log for what happened (rolls, cards, roasts...)
+  function note(name, kind, n, mine) {
+    var item = { id: "p" + Date.now() + ":" + String(name) + ":" + kind, circle: active, user: String(name), kind: kind, n: n,
+                 text: "", ts: Math.floor(wallNow()), mine: !!mine }
+    log = log.concat([item]).slice(-300)
+  }
+  property int unread: 0            // said while the panel was closed
+  property int mentions: 0          // of those, the ones that named you
 
   // who sits around the fire, you first, then everyone else seen in the last
   // ten minutes, then the rest of the circle (dimmed as away)
@@ -157,19 +270,37 @@ Item {
     var c = activeCircle
     if (!c) return []
     var now = Date.now() / 1000
-    var out = [{ name: user, away: myState === "away", focus: focusRemaining > 0, you: true }]
+    var out = [{ name: user, away: myState === "away", focus: focusRemaining > 0, you: true, song: mySong,
+                 wave: waves[user.toLowerCase()] === undefined ? -99 : waves[user.toLowerCase()] }]
     var rest = []
     for (var i = 0; i < c.members.length; i++) {
       var m = c.members[i]
       if (m.toLowerCase() === user.toLowerCase()) continue
       var p = people[m.toLowerCase()]
       var here = p && now - p.seen < 75 && p.state !== "away"
-      var entry = { name: m, away: !here, focus: !!(p && p.focus), song: p ? p.song : "", verified: !!(p && p.verified), seen: p ? p.seen : 0 }
+      var entry = { name: m, away: !here, focus: !!(p && p.focus), song: p ? p.song : "", verified: !!(p && p.verified), seen: p ? p.seen : 0,
+                    wave: waves[m.toLowerCase()] === undefined ? -99 : waves[m.toLowerCase()] }
       if (here) out.push(entry); else rest.push(entry)
     }
     rest.sort(function(a, b) { return b.seen - a.seen })
     return out.concat(rest).slice(0, 8)
   }
+  // the names in seat order; changes only when someone sits down, leaves or
+  // moves, so the faces on the desktop are not rebuilt on every heartbeat
+  property var seatNames: []
+  property var seatSince: ({})      // name -> scene second they sat down (they fade in)
+  onSeatedChanged: {
+    var names = seated.map(function(x) { return x.name })
+    if (names.join(",") === seatNames.join(",")) return
+    var since = {}
+    for (var i = 0; i < names.length; i++) {
+      var k = names[i].toLowerCase()
+      since[k] = seatSince[k] !== undefined ? seatSince[k] : (seatNames.length ? clock : -99)
+    }
+    seatSince = since
+    seatNames = names
+  }
+  function seatOf(name) { for (var i = 0; i < seated.length; i++) if (seated[i].name === name) return seated[i]; return null }
   readonly property int presentCount: { var n = 0; for (var i = 0; i < seated.length; i++) if (!seated[i].away) n++; return n }
   readonly property int othersHere: Math.max(0, presentCount - 1)
 
@@ -186,6 +317,7 @@ Item {
     interval: 1000
     repeat: true
     running: root.focusSession !== null || Object.keys(root.drafts).length > 0 || Object.keys(root.said).length > 0
+             || Object.keys(root.pops).length > 0 || root.card !== null
     onTriggered: { root.nowSec = Date.now() / 1000; root.expire() }
   }
 
@@ -198,6 +330,7 @@ Item {
   }
   function resetCamp() {
     circles = []; active = ""; people = ({}); drafts = ({}); said = ({}); log = []; invites = []; focusSession = null; relaysUp = 0
+    roasts = ({}); tosses = ({}); logTimes = []; pops = ({}); card = null
   }
   function send(obj) {
     if (!runProc.running) return false
@@ -229,6 +362,15 @@ Item {
   function say(text) {
     text = plain(text).trim().slice(0, 280)
     if (!text) return false
+    var cmd = { "/roll": roll, "/dice": roll, "/coin": flip, "/flip": flip, "/card": drawCard, "/q": drawCard,
+                "/log": throwLog, "/roast": roast, "/mallow": roast, "/wish": wish, "/wave": wave }[text.toLowerCase()]
+    if (cmd) {
+      typeTimer.stop(); myDraft = ""
+      var d0 = Object.assign({}, drafts); delete d0[user.toLowerCase()]; drafts = d0
+      send({ op: "type", circle: active, text: "" })
+      cmd()
+      return true
+    }
     typeTimer.stop()
     myDraft = ""
     var d = Object.assign({}, drafts); delete d[user.toLowerCase()]; drafts = d
@@ -239,6 +381,19 @@ Item {
     addBurst(kind, user)
     send({ op: "spark", circle: active, kind: kind })
   }
+  // wave at the fire: ripples round your face on everyone's desktop
+  function wave() {
+    markWave(user)
+    send({ op: "spark", circle: active, kind: "wave" })
+  }
+  function markWave(name) {
+    var w = Object.assign({}, waves); w[String(name).toLowerCase()] = clock; waves = w
+    rev++
+  }
+  function mentionsMe(text) {
+    return user !== "" && new RegExp("(^|[^A-Za-z0-9-])@" + user.replace(/-/g, "\\-") + "(?![A-Za-z0-9-])", "i").test(String(text))
+  }
+  onPanelOpenChanged: if (panelOpen) { unread = 0; mentions = 0 }
   function startFocus(minutes) { send({ op: "focus", circle: active, action: "start", minutes: Math.max(5, Math.min(180, minutes | 0)) }) }
   function stopFocus() { send({ op: "focus", circle: active, action: "stop" }) }
   function createCircle(name) { send({ op: "create", name: plain(name).slice(0, 40) }) }
@@ -259,10 +414,14 @@ Item {
     var b = bursts.filter(function(x) { return root.clock - x.born < 3.4 })
     if (b.length >= 6) b = b.slice(b.length - 5)
     bursts = b.concat([{ born: clock, kind: kind, seed: Math.random() * 100, by: by }])
-    flare = 1
+    kindle(1)
+  }
+  function kindle(amount) {
+    flare = Math.max(flare, amount)
+    flareFade.restart()
   }
   property real flare: 0            // a stoke makes the fire leap for a moment
-  NumberAnimation on flare { id: flareFade; running: root.flare > 0; to: 0; duration: Style.duration(1400); easing.type: Easing.OutCubic }
+  NumberAnimation { id: flareFade; target: root; property: "flare"; to: 0; duration: Style.duration(1400); easing.type: Easing.OutCubic }
 
   function expire() {
     var now = Date.now(), changed = false
@@ -273,6 +432,15 @@ Item {
     var s = Object.assign({}, said)
     for (var k2 in s) if (now - s[k2].at > 9000) { delete s[k2]; changed = true }
     if (changed) said = s
+    changed = false
+    var pp = Object.assign({}, pops)
+    for (var k3 in pp) if (now - pp[k3].at > 4200) { delete pp[k3]; changed = true }
+    if (changed) pops = pp
+    if (card && now - card.at > 45000) card = null
+    // someone else's marshmallow they never pulled out
+    var rr = null
+    for (var k4 in roasts) if (k4 !== user.toLowerCase() && wallNow() - roasts[k4] > roastSecs * roastBurn + 2) { rr = rr || Object.assign({}, roasts); delete rr[k4] }
+    if (rr) roasts = rr
     if (focusSession && focusRemaining <= 0) {
       notify(strings.t("notify.focusDone.title"), strings.t("notify.focusDone.body"), "focus")
       focusSession = null
@@ -330,13 +498,21 @@ Item {
         key = item.user.toLowerCase()
         var s = Object.assign({}, said); s[key] = { text: item.text, at: Date.now() }; said = s
         var d2 = Object.assign({}, drafts); delete d2[key]; drafts = d2
-        if (!item.mine && !panelOpen && !sceneShown)
-          notify(item.user, item.text, "say")
+        if (!item.mine) kindle(0.45)
+        var named = !item.mine && mentionsMe(item.text)
+        if (!item.mine && !panelOpen) { unread++; if (named) mentions++ }
+        if (named && !panelOpen) notify(root.strings.t("notify.mention.title").split("%1").join(item.user), item.text, "mention")
+        else if (!item.mine && !panelOpen && !sceneShown) notify(item.user, item.text, "say")
       }
       if (!item.mine) touch(item.user, item.verified)
       break
     case "spark":
-      if (j.circle === active && !j.mine) addBurst(j.kind, j.user)
+      if (j.circle !== active || j.mine) break
+      if (j.kind === "wave") markWave(j.user)
+      else addBurst(j.kind, j.user)
+      break
+    case "play":
+      onPlay(j)
       break
     case "focus":
       if (j.circle !== active) break
@@ -366,6 +542,43 @@ Item {
     case "error":
       if (j.reason === "signedout") linkState = "signedout"
       break
+    }
+  }
+  function onPlay(j) {
+    if (!validName(j.user)) return
+    var key = String(j.user).toLowerCase(), n = j.n | 0
+    if (j.game === "card") {
+      // cards stay in the history: show it in the log, float it only when fresh
+      var id = String(j.id)
+      for (var i = log.length - 1; i >= 0 && i >= log.length - 80; i--) if (log[i].id === id) return
+      if (n < 0 || n >= cardCount) return
+      var item = { id: id, circle: String(j.circle), user: String(j.user), kind: "card", n: n, text: "", ts: j.ts | 0, mine: !!j.mine }
+      var l = log.concat([item]); l.sort(function(a, b) { return a.ts - b.ts }); log = l.slice(-300)
+      recentCards = recentCards.concat([n]).slice(-12)
+      if (j.circle === active && wallNow() - item.ts < 40) {
+        card = { n: n, by: String(j.user), at: Date.now() - Math.max(0, wallNow() - item.ts) * 1000 }
+        kindle(0.6)
+        if (!j.mine && !panelOpen) unread++
+      }
+      if (!j.mine) touch(j.user, j.verified)
+      return
+    }
+    if (j.circle !== active || j.mine) return
+    touch(j.user, j.verified)
+    switch (j.game) {
+    case "mallow":
+      if (j.action === "start") { var r = Object.assign({}, roasts); r[key] = wallNow(); roasts = r }
+      else {
+        endRoast(key)
+        showPop(j.user, j.action === "drop" ? "drop" : "mallow", n)
+        note(j.user, j.action === "drop" ? "drop" : "mallow", n, false)
+        if (j.action === "eat" && n >= 55 && n < 80) addBurst("star", j.user)
+      }
+      break
+    case "log": tossLocal(j.user); break
+    case "roll": if (n >= 1 && n <= 6) { showPop(j.user, "roll", n); note(j.user, "roll", n, false) } break
+    case "coin": showPop(j.user, "coin", n ? 1 : 0); note(j.user, "coin", n ? 1 : 0, false); break
+    case "wish": addBurst("star", j.user); note(j.user, "wish", 0, false); break
     }
   }
   function touch(name, verified) {
@@ -426,7 +639,7 @@ Item {
       lastSayNote = Date.now()
     }
     var a = ["notify-send", "--app-name=Campfire", "--icon=" + Qt.resolvedUrl("assets/fire.svg").toString().replace(/^file:\/\//, ""),
-             "--urgency=" + (kind === "invite" ? "normal" : "low"),
+             "--urgency=" + (kind === "invite" || kind === "mention" ? "normal" : "low"),
              "--expire-time=" + (kind === "invite" ? 12000 : 6000),
              "--hint=string:x-canonical-private-synchronous:campfire-" + kind,
              "--", plain(title).slice(0, 80), plain(body).slice(0, 200)]
@@ -445,7 +658,11 @@ Item {
 
   property bool panelOpen: false      // set by the bar widget
   property int panelRequests: 0       // the scene asks the bar widget to open the panel
-  function requestPanel() { panelRequests++ }
+  property string mentionRequest: ""  // a face you clicked: the panel starts your line with @name
+  function requestPanel(name) {
+    mentionRequest = validName(name) ? name : ""
+    panelRequests++
+  }
   property bool sceneShown: false     // true while the fire is in view on some screen
 
   readonly property var targetScreens: {
@@ -487,7 +704,7 @@ Item {
       WlrLayershell.layer: WlrLayer.Bottom
       WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
 
-      mask: Region { item: scene.hitZone }
+      mask: Region { item: scene.hitZone; Region { item: scene.cardZone } }
 
       onDesktopInViewChanged: root.sceneShown = desktopInView && visible
       onVisibleChanged: root.sceneShown = desktopInView && visible

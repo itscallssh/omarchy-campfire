@@ -36,6 +36,22 @@ Item {
   implicitHeight: column.implicitHeight
 
   readonly property color dim: Qt.darker(fg, 1.45)
+  property int focusMinutes: 25
+  function clockText(sec) {
+    sec = Math.max(0, Math.ceil(sec))
+    var m = Math.floor(sec / 60), r = sec % 60
+    return Commons.I18n.formatNumber(m) + ":" + Commons.I18n.formatNumber(r < 10 ? "0" + r : String(r))
+  }
+
+  // a face clicked on the desktop opens the panel with @name ready to go
+  Connections {
+    target: root.service
+    function onPanelRequestsChanged() {
+      var n = root.service.mentionRequest
+      if (n && root.page === "camp") Qt.callLater(function() { chat.insertMention(n) })
+      root.service.mentionRequest = ""
+    }
+  }
 
   component Label: Text {
     textFormat: Text.PlainText
@@ -259,25 +275,57 @@ Item {
         }
       }
 
-      // who is in the circle
+      // who is in the circle: click a face to mention them
       Flow {
         width: parent.width
-        spacing: Style.space(10)
+        spacing: Style.space(8)
         Repeater {
           model: root.service ? root.service.seated : []
-          Row {
+          Item {
+            id: chip
             required property var modelData
-            spacing: Style.space(4)
-            Rectangle {
-              width: Style.space(7); height: width; radius: width / 2
-              anchors.verticalCenter: parent.verticalCenter
-              color: modelData.focus ? "#8cb4ff" : modelData.away ? Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.25) : "#ff9a3c"
+            width: chipRow.implicitWidth
+            height: chipRow.implicitHeight
+            opacity: modelData.away ? 0.5 : 1
+            Row {
+              id: chipRow
+              spacing: Style.space(5)
+              Item {
+                width: Style.space(22); height: width
+                anchors.verticalCenter: parent.verticalCenter
+                Avatar { anchors.fill: parent; name: chip.modelData.name }
+                Rectangle {
+                  width: Style.space(8); height: width; radius: width / 2
+                  anchors.right: parent.right; anchors.bottom: parent.bottom
+                  anchors.rightMargin: -Style.space(1); anchors.bottomMargin: -Style.space(1)
+                  border.width: Math.max(1, Style.space(1.5))
+                  border.color: Commons.Color.popups.background
+                  color: chip.modelData.focus ? "#8cb4ff" : chip.modelData.away ? Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.35) : "#ff9a3c"
+                }
+              }
+              Column {
+                anchors.verticalCenter: parent.verticalCenter
+                Label {
+                  text: chip.modelData.you ? root.tr("scene.you") : chip.modelData.name
+                  wrapMode: Text.NoWrap
+                  font.pixelSize: Style.font.bodySmall
+                }
+                Label {
+                  visible: !!chip.modelData.song
+                  width: Math.min(implicitWidth, Style.space(120))
+                  text: "\u266A " + (chip.modelData.song || "")
+                  wrapMode: Text.NoWrap
+                  elide: Text.ElideRight
+                  color: root.dim
+                  font.pixelSize: Style.font.caption
+                }
+              }
             }
-            Label {
-              text: modelData.you ? root.tr("scene.you") : modelData.name
-              wrapMode: Text.NoWrap
-              font.pixelSize: Style.font.bodySmall
-              color: modelData.away ? root.dim : root.fg
+            MouseArea {
+              anchors.fill: parent
+              enabled: !chip.modelData.you
+              cursorShape: Qt.PointingHandCursor
+              onClicked: chat.insertMention(chip.modelData.name)
             }
           }
         }
@@ -292,10 +340,26 @@ Item {
         onCloseRequested: root.closeRequested()
       }
 
-      // sparks and focus
-      Row {
+      // games round the fire
+      Label {
+        text: root.tr("fun.title")
+        color: root.dim
+        font.pixelSize: Style.font.caption
+      }
+      Flow {
         width: parent.width
         spacing: Style.space(6)
+        Button {
+          iconText: "\u{F1970}"
+          text: root.service && root.service.roasting ? root.tr("fun.eat") : root.tr("fun.roast")
+          bordered: root.service && root.service.roasting
+          onClicked: root.service.roast()
+        }
+        Button { iconText: "\u{F08C8}"; tooltipText: root.tr("fun.log"); onClicked: root.service.throwLog() }
+        Button { iconText: "\u{F076E}"; tooltipText: root.tr("fun.roll"); onClicked: root.service.roll() }
+        Button { iconText: "\u{F188F}"; tooltipText: root.tr("fun.coin"); onClicked: root.service.flip() }
+        Button { iconText: "\u{F1738}"; tooltipText: root.tr("fun.card"); onClicked: root.service.drawCard() }
+        // sparks everyone sees, and a wave
         Repeater {
           model: [{ k: "spark", g: "\u{F1545}" }, { k: "heart", g: "\u{F02D1}" }, { k: "star", g: "\u{F04CE}" }, { k: "ring", g: "\u{F0766}" }]
           Button {
@@ -305,25 +369,73 @@ Item {
             onClicked: root.service.stoke(modelData.k)
           }
         }
-        Item { width: Style.space(6); height: 1 }
         Button {
-          visible: root.service && root.service.focusRemaining <= 0
-          iconText: "\u{F13AB}"
-          text: root.fmt("focus.start", Commons.I18n.formatNumber(25))
-          tooltipText: root.tr("focus.tip")
-          onClicked: root.service.startFocus(25)
+          iconText: "\u{F1821}"
+          tooltipText: root.tr("wave.tip")
+          onClicked: root.service.wave()
         }
-        Button {
-          visible: root.service && root.service.focusRemaining <= 0
-          text: Commons.I18n.formatNumber(50)
-          tooltipText: root.tr("focus.tip")
-          onClicked: root.service.startFocus(50)
+      }
+
+      // a shared focus session: pick a length, everyone's fire keeps time
+      Item {
+        width: parent.width
+        height: focusRow.height + (focusBar.visible ? focusBar.height + Style.space(6) : 0)
+        Row {
+          id: focusRow
+          width: parent.width
+          spacing: Style.space(6)
+          readonly property bool running: root.service && root.service.focusRemaining > 0
+          Button {
+            visible: !focusRow.running
+            text: "\u2212"
+            tooltipText: root.tr("focus.shorter")
+            onClicked: root.focusMinutes = Math.max(5, root.focusMinutes - 5)
+          }
+          Button {
+            visible: !focusRow.running
+            iconText: "\u{F13AB}"
+            text: root.fmt("focus.start", Commons.I18n.formatNumber(root.focusMinutes))
+            tooltipText: root.tr("focus.tip")
+            bordered: true
+            onClicked: root.service.startFocus(root.focusMinutes)
+          }
+          Button {
+            visible: !focusRow.running
+            text: "+"
+            tooltipText: root.tr("focus.longer")
+            onClicked: root.focusMinutes = Math.min(120, root.focusMinutes + 5)
+          }
+          Label {
+            visible: focusRow.running
+            anchors.verticalCenter: parent.verticalCenter
+            width: parent.width - stopBtn.width - Style.space(6)
+            wrapMode: Text.NoWrap
+            elide: Text.ElideRight
+            text: root.service && root.service.focusSession ? root.fmt("focus.running", root.service.focusSession.by === root.service.user ? root.tr("scene.you") : root.service.focusSession.by).split("%2").join(root.clockText(root.service.focusRemaining)) : ""
+          }
+          Button {
+            id: stopBtn
+            visible: focusRow.running
+            iconText: "\u{F04DB}"
+            text: root.tr("focus.stop")
+            onClicked: root.service.stopFocus()
+          }
         }
-        Button {
-          visible: root.service && root.service.focusRemaining > 0
-          iconText: "\u{F04DB}"
-          text: root.tr("focus.stop")
-          onClicked: root.service.stopFocus()
+        Rectangle {
+          id: focusBar
+          visible: focusRow.running
+          anchors.top: focusRow.bottom
+          anchors.topMargin: Style.space(6)
+          width: parent.width
+          height: Style.space(3)
+          radius: height / 2
+          color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.12)
+          Rectangle {
+            height: parent.height
+            radius: parent.radius
+            width: parent.width * (root.service ? root.service.focusProgress : 0)
+            color: "#8cb4ff"
+          }
         }
       }
 

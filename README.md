@@ -7,7 +7,14 @@ A small campfire on your Omarchy desktop with your friends sitting around it.
 - **Faces by the fire.** Everyone in your circle sits on a log, their GitHub picture as their face. Friends who stepped away fade back into the dark.
 - **Talk, live.** Whatever someone types appears over their head letter by letter as they type it, and settles into a speech bubble when they press Enter. Persian, Arabic and Hebrew read right to left.
 - **Stoke it.** Click the fire and a burst of sparks rises for everyone. Hearts, stars and smoke rings from the panel. The more friends sit down, the higher it burns.
-- **Focus together.** Start a 25 or 50 minute session and a ring of light runs round the fire for everyone until it's done. The fire burns calm and blue at the root meanwhile.
+- **Roast marshmallows.** Hold one over the flames and pull it out at the right moment: everyone watches it go from white to golden, and a forgotten one catches fire and drops in. A perfect golden one gets a shower of stars.
+- **Question cards.** Draw a card from a deck of 48 campfire questions and it floats over the fire for the whole circle, each in their own language. Good for the quiet moments.
+- **Feed the fire.** Throw a log on and watch it arc into the flames. Logs pile up and the fire burns bigger for a while, then settles.
+- **Shooting stars.** Every few minutes a star crosses the sky, at the same moment for everyone in the circle. Catch it and make a wish.
+- **Dice and coins.** Roll a die or flip a coin over your head to settle who's buying.
+- **A guitar for the music.** Friends sharing what they listen to sit with a guitar on their lap and notes drifting up.
+- **Wave and mention.** Click your own face to wave; click a friend's to start a line with @their-name. You're told when someone mentions you.
+- **Focus together.** Start a focus session (5 to 120 minutes) and a ring of light runs round the fire for everyone until it's done. The fire burns calm and blue at the root meanwhile.
 - **What's playing.** A note by someone's name means music is on; hover their face to read the song (only if they allow it).
 - The fire moves only while your desktop is in view (no windows on the workspace). Otherwise it holds still and costs nothing.
 
@@ -35,7 +42,11 @@ bindd = SUPER SHIFT, F, Campfire, exec, omarchy-shell shell toggle io.github.its
 | On the desktop | |
 |---|---|
 | Click the fire | sparks for everyone (Shift-click: a heart) |
-| Right-click the fire, or click a face | open the circle |
+| Right-click the fire | open the circle |
+| Click your face / a friend's face | wave / mention them |
+| Hover the scene | your tray by your seat: marshmallow, log, die, coin, question card |
+
+In the circle, type `/roll`, `/coin`, `/card`, `/roast`, `/log`, `/wish` or `/wave`.
 
 ## Settings
 

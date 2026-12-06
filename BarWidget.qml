@@ -32,11 +32,14 @@ BarWidget {
 
   readonly property int here: service ? service.othersHere : 0
   readonly property bool inviting: !!service && service.invites.length > 0
+  readonly property int unread: service ? service.unread : 0
+  readonly property bool called: !!service && service.mentions > 0
   readonly property string tip: {
     if (!service) return "Campfire"
     var t = service.strings
     if (service.linkState === "signedout") return t.t("tooltip.signedout")
     if (inviting) return t.t("tooltip.invite").split("%1").join(service.invites[0].from)
+    if (unread > 0) return t.tn("tooltip.unread", unread).split("%1").join(Commons.I18n.formatNumber(unread))
     if (!service.activeCircle) return t.t("tooltip.nofire")
     if (here === 0) return t.t("tooltip.alone")
     return t.tn("tooltip.here", here).split("%1").join(Commons.I18n.formatNumber(here))
@@ -46,8 +49,9 @@ BarWidget {
     id: button
     anchors.fill: parent
     bar: root.bar
-    text: "\u{F0EDD}" + (root.here > 0 && !root.vertical ? " " + Commons.I18n.formatNumber(root.here) : "")
-    active: root.inviting
+    // the flame, then friends here; a dot when something was said while you were away
+    text: "\u{F0EDD}" + (root.here > 0 && !root.vertical ? " " + Commons.I18n.formatNumber(root.here) : "") + (root.unread > 0 && !root.vertical ? " \u2022" : "")
+    active: root.inviting || root.called
     tooltipText: root.tip
     onPressed: function(b) {
       if (!root.service) return

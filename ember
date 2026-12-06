@@ -61,6 +61,7 @@ SAY_KEEP = 24 * 3600
 INVITE_KEEP = 7 * 24 * 3600
 HISTORY_WINDOW = 6 * 3600
 MAX_TEXT = 280
+PLAYS = ("mallow", "roll", "coin", "log", "wish", "card")
 MAX_DRAFT = 140
 MAX_CIRCLES = 12
 MAX_MEMBERS = 16
@@ -938,6 +939,15 @@ class Camp:
         elif t == "focus":
             emit(dict(base, ev="focus", action=str(body.get("a", ""))[:8],
                       start=int(body.get("st", 0) or 0), minutes=max(1, min(180, int(body.get("min", 25) or 25)))))
+        elif t == "play":
+            g = str(body.get("g", ""))
+            if g in PLAYS:
+                a = str(body.get("a", ""))[:8]
+                try:
+                    n = max(0, min(999, int(body.get("n", 0) or 0)))
+                except (TypeError, ValueError):
+                    n = 0
+                emit(dict(base, ev="play", game=g, action=a, n=n))
         elif t == "log":
             emit(dict(base, ev="log"))
         elif t == "bye":
@@ -1079,8 +1089,25 @@ class Camp:
                           "text": text, "ts": r[0]["created_at"], "id": r[0]["id"][:16], "sent": r[1]})
         elif op == "spark":
             k = str(cmd.get("kind", "spark"))
-            if re.match(r"^[a-z]{1,12}$", k):
+            if k in ("spark", "heart", "star", "ring", "wave"):
                 self.send_circle(cid, KIND_LIVE, {"t": "spark", "k": k})
+        elif op == "play":
+            # little games round the fire. A question card stays in the
+            # circle's history; everything else is of the moment.
+            g = str(cmd.get("game", ""))
+            if g in PLAYS:
+                try:
+                    n = max(0, min(999, int(cmd.get("n", 0) or 0)))
+                except (TypeError, ValueError):
+                    n = 0
+                body = {"t": "play", "g": g, "a": str(cmd.get("action", ""))[:8], "n": n}
+                if g == "card":
+                    r = self.send_circle(cid, KIND_SAY, body, keep=SAY_KEEP)
+                    if r:
+                        emit({"ev": "play", "circle": cid, "user": self.user, "verified": True, "mine": True,
+                              "game": g, "action": body["a"], "n": n, "ts": r[0]["created_at"], "id": r[0]["id"][:16]})
+                else:
+                    self.send_circle(cid, KIND_LIVE, body)
         elif op == "presence":
             self.presence = {"state": str(cmd.get("state", "here"))[:12], "song": str(cmd.get("song", ""))[:80],
                              "focus": int(cmd.get("focus", 0) or 0)}
