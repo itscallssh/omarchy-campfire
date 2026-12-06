@@ -14,6 +14,7 @@ A small campfire on your Omarchy desktop with your friends sitting around it.
 - **Wave and mention.** Click your own face to wave; click a friend's to start a line with @their-name. You're told when someone mentions you.
 - **Focus together.** Start a focus session (5 to 120 minutes) and a ring of light runs round the fire for everyone until it's done. The fire burns calm and blue at the root meanwhile.
 - **What's playing.** A note by someone's name means music is on; hover their face to read the song (only if they allow it).
+- **Lakeside wallpaper.** Campfire comes with a night picture of a mountain lake, and sets it as your desktop background when it starts, so the fire sits on the shore. Turn it off in the settings and your previous wallpaper comes back.
 - The fire moves only while your desktop is in view (no windows on the workspace). Otherwise it holds still and costs nothing.
 
 ## Install
@@ -48,7 +49,7 @@ omarchy plugin update io.github.itscallssh.campfire --yes && omarchy restart she
 
 ## Settings
 
-Position (left, center, right), size (small, medium, large), monitor, whether to share what's playing, and whether to be told when a friend sits down.
+Position (left, center, right), size (small, medium, large), monitor, the Lakeside wallpaper (on by default), whether to share what's playing, and whether to be told when a friend sits down.
 
 ## Is it safe?
 
@@ -60,6 +61,8 @@ Position (left, center, right), size (small, medium, large), monitor, whether to
 - **Hard limits:** 12 circles, 16 people a circle, 280 characters a message, 60 events per sender every 10 seconds. Names are checked against GitHub's rules, all text is shown as plain text, and an event from someone claiming your name with another key is dropped.
 
 ## Remove
+
+Turn off the Lakeside wallpaper in the settings first if you want your old wallpaper back, then:
 
 ```bash
 omarchy plugin remove io.github.itscallssh.campfire
@@ -74,6 +77,7 @@ Then delete the `campfire.json` gist on GitHub if you like, and revoke the app a
 ./ember selftest                 # cryptography vectors
 node test/run.js                 # QML checks and the fire's maths
 python3 test/live_relay.py       # two campers on a real relay (needs the network)
+bash test/wallpaper.test.sh      # wallpaper on and off with a fake omarchy
 omarchy plugin validate .
 ```
 

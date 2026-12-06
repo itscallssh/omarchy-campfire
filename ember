@@ -46,7 +46,7 @@ import urllib.error
 import urllib.request
 
 APP = "campfire"
-VERSION = "1.1.1"
+VERSION = "1.2.0"
 CARD_FILE = "campfire.json"
 CLIENT_ID = "Ov23liYpVGDBTsqfRTVw"   # the itscallssh OAuth app, device flow, no secret
 API = os.environ.get("CAMPFIRE_API", "https://api.github.com")
@@ -1231,6 +1231,74 @@ def cmd_selftest():
     sys.exit(0 if ok else 1)
 
 
+# ------------------------------------------------------------------ wallpaper
+# The Lakeside picture ships with the plugin. "wallpaper apply" makes it the
+# desktop background through Omarchy's own command and remembers the one it
+# replaced; "wallpaper restore" puts that one back if Lakeside is still on.
+HERE = os.path.dirname(os.path.realpath(__file__))
+WALLPAPER = os.path.join(HERE, "assets", "lakeside.jpg")
+PREV_BG = os.path.join(STATE, "previous-background")
+
+
+def current_background():
+    home = os.path.expanduser("~")
+    for link in (os.path.join(home, ".local", "state", "omarchy", "current", "background"),
+                 os.path.join(home, ".config", "omarchy", "current", "background")):
+        if os.path.lexists(link):
+            real = os.path.realpath(link)
+            return real if os.path.isfile(real) else ""
+    return ""
+
+
+def set_background(path):
+    import shutil
+    import subprocess
+    for cmd in (["omarchy", "theme", "bg", "set", path], ["omarchy-theme-bg-set", path]):
+        if not shutil.which(cmd[0]):
+            continue
+        try:
+            r = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=30)
+        except Exception:
+            continue
+        if r.returncode == 0:
+            return True
+    return False
+
+
+def cmd_wallpaper(action):
+    ours = os.path.realpath(WALLPAPER)
+    now = current_background()
+    if action == "apply":
+        if not os.path.isfile(ours):
+            emit({"event": "wallpaper", "state": "failed"})
+            return
+        if now == ours:
+            emit({"event": "wallpaper", "state": "on"})
+            return
+        if now:
+            os.makedirs(STATE, mode=0o700, exist_ok=True)
+            with open(PREV_BG, "w") as f:
+                f.write(now)
+        emit({"event": "wallpaper", "state": "on" if set_background(ours) else "failed"})
+    elif action == "restore":
+        prev = ""
+        try:
+            with open(PREV_BG) as f:
+                prev = f.read().strip()
+        except OSError:
+            pass
+        ok = True
+        if now == ours and prev and os.path.isfile(prev) and os.path.realpath(prev) != ours:
+            ok = set_background(prev)
+        if ok:
+            try:
+                os.remove(PREV_BG)
+            except OSError:
+                pass
+        emit({"event": "wallpaper", "state": "off" if ok else "failed"})
+
+
 def main(argv):
     cmd = argv[1] if len(argv) > 1 else ""
     if cmd == "status":
@@ -1248,6 +1316,8 @@ def main(argv):
         cmd_run()
     elif cmd == "selftest":
         cmd_selftest()
+    elif cmd == "wallpaper" and len(argv) > 2 and argv[2] in ("apply", "restore"):
+        cmd_wallpaper(argv[2])
     else:
         sys.stderr.write(__doc__)
         sys.exit(2)

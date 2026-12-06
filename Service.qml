@@ -35,6 +35,17 @@ Item {
   readonly property real sceneScale: ({ small: 0.8, medium: 1.0, large: 1.3 })[String(setting("size", "medium"))] || 1.0
   readonly property bool shareMusic: String(setting("shareMusic", "true")) !== "false"
   readonly property string monitorName: String(setting("monitor", ""))
+  // the Lakeside wallpaper comes on with the plugin; turning it off puts the old one back
+  readonly property bool wallpaper: String(setting("wallpaper", "true")) !== "false"
+  property bool wallpaperDone: false
+  onWallpaperChanged: if (wallpaperDone) wallTimer.restart()
+  Timer { id: wallTimer; interval: 1500; onTriggered: root.syncWallpaper() }
+  function syncWallpaper() {
+    if (wallProc.running) { wallTimer.restart(); return }
+    wallProc.command = [root.helper, "wallpaper", root.wallpaper ? "apply" : "restore"]
+    wallProc.running = true
+  }
+  Process { id: wallProc; onExited: root.wallpaperDone = true }
   readonly property bool sessionLocked: shell ? !!shell.sessionLocked : false
   property bool hidden: false
 
@@ -735,5 +746,5 @@ Item {
     }
   }
 
-  Component.onCompleted: check()
+  Component.onCompleted: { check(); wallTimer.start() }
 }

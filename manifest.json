@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.itscallssh.campfire",
   "name": "Campfire",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "author": "itscallssh",
   "license": "MIT",
   "description": "A small campfire on your desktop with your friends sitting around it, each with their GitHub face. What anyone types appears over their head letter by letter as they type it. Click the fire to stoke it and everyone sees the sparks; start a shared focus session and a ring of light runs round the fire until it's done; see who's away and what everyone is listening to. Sign in with GitHub once (gist permission only). Everything is sealed on your computer before it travels over public Nostr relays, which can't read it.",
@@ -26,7 +26,8 @@
       "size": "medium",
       "monitor": "",
       "shareMusic": true,
-      "joinNotices": true
+      "joinNotices": true,
+      "wallpaper": true
     },
     "schema": [
       {
@@ -59,6 +60,13 @@
         "label": "Monitor",
         "defaultValue": "",
         "description": "Optional. The monitor the fire sits on, by name (as hyprctl monitors shows it). Empty means the first monitor."
+      },
+      {
+        "key": "wallpaper",
+        "type": "boolean",
+        "label": "Lakeside wallpaper",
+        "defaultValue": true,
+        "description": "Set the Lakeside night picture as your desktop background while Campfire is on. Turning it off puts your previous wallpaper back."
       },
       {
         "key": "shareMusic",
