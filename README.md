@@ -42,6 +42,12 @@ Click the flame in the bar and sign in with GitHub. If Paper Planes is signed in
 
 In the circle, type `/roll`, `/coin`, `/card`, `/roast`, `/log`, `/wish` or `/wave`.
 
+## Update
+
+```bash
+omarchy plugin update io.github.itscallssh.campfire --yes && omarchy restart shell
+```
+
 ## Settings
 
 Position (left, center, right), size (small, medium, large), monitor, whether to share what's playing, and whether to be told when a friend sits down.
